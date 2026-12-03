@@ -368,3 +368,90 @@ final class LogInbox {
         return result
     }
 }
+
+/// 按起始时间戳过滤历史日志：丢弃早于设备选择时刻的缓存行，进入实时流后零拷贝直通。
+struct LogStartFilter {
+    private let startTimestamp: String
+    private let startMonth: Int
+    private var reachedLive = false
+    private var pending = Data()
+    private var diagnostics = Data()
+
+    init?(since timestamp: String?) {
+        guard let timestamp, Self.isValidTimestamp(timestamp),
+              let month = Int(timestamp.prefix(2)) else { return nil }
+        self.startTimestamp = timestamp
+        self.startMonth = month
+    }
+
+    static func isValidTimestamp(_ text: String) -> Bool {
+        let bytes = Array(text.utf8)
+        guard bytes.count == 18 else { return false }
+        let digitIndices = [0, 1, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16, 17]
+        return bytes[2] == 45 && bytes[5] == 32 && bytes[8] == 58 && bytes[11] == 58 && bytes[14] == 46
+            && digitIndices.allSatisfy { bytes[$0] >= 48 && bytes[$0] <= 57 }
+    }
+
+    static func parseDeviceTimestamp(_ output: String) -> String? {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "_", with: " ")
+        if isValidTimestamp(trimmed) { return trimmed }
+        if trimmed.count == 14 {
+            let candidate = trimmed + ".000"
+            if isValidTimestamp(candidate) { return candidate }
+        }
+        return nil
+    }
+
+    static func isLineAtOrAfter(_ line: String, startTimestamp: String, startMonth: Int) -> Bool? {
+        guard line.count >= 18 else { return nil }
+        let prefix = String(line.prefix(18))
+        guard isValidTimestamp(prefix), let lineMonth = Int(prefix.prefix(2)) else { return nil }
+        if lineMonth == 1 && startMonth == 12 { return true }
+        if lineMonth == 12 && startMonth == 1 { return false }
+        return prefix >= startTimestamp
+    }
+
+    mutating func filter(_ chunk: Data) -> Data {
+        if reachedLive { return chunk }
+        pending.append(chunk)
+        guard let lastNewline = pending.lastIndex(of: 10) else {
+            if pending.count > 256 * 1024 { pending.removeAll(keepingCapacity: true) }
+            return Data()
+        }
+        let complete = pending[...lastNewline]
+        pending = Data(pending.suffix(from: lastNewline + 1))
+
+        var output = Data()
+        var lineStart = complete.startIndex
+        while lineStart < complete.endIndex {
+            let lineEnd = complete[lineStart...].firstIndex(of: 10) ?? complete.endIndex
+            let lineSlice = complete[lineStart..<lineEnd]
+            let nextStart = lineEnd < complete.endIndex ? complete.index(after: lineEnd) : complete.endIndex
+            let text = String(decoding: lineSlice, as: UTF8.self)
+            if let atOrAfter = Self.isLineAtOrAfter(text, startTimestamp: startTimestamp, startMonth: startMonth) {
+                if atOrAfter {
+                    reachedLive = true
+                    diagnostics.removeAll(keepingCapacity: false)
+                    output.append(complete[lineStart..<complete.endIndex])
+                    if !pending.isEmpty {
+                        output.append(pending)
+                        pending.removeAll(keepingCapacity: false)
+                    }
+                    break
+                }
+            } else if !text.hasPrefix("--------- beginning of "), diagnostics.count < 16 * 1024 {
+                diagnostics.append(complete[lineStart..<nextStart])
+            }
+            lineStart = nextStart
+        }
+        return output
+    }
+
+    mutating func finishDiagnostics(exitCode: Int32) -> Data {
+        guard !reachedLive, exitCode != 0 else { return Data() }
+        var result = diagnostics
+        if !pending.isEmpty { result.append(pending) }
+        return result
+    }
+}

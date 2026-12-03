@@ -22,6 +22,8 @@ final class LogController: NSObject, NSSearchFieldDelegate {
     private var currentDevice: Device?
     private var process: Process?
     private var timer: Timer?
+    private var startGeneration = 0
+    private var isStarting = false
     private var lastQuery = ""
     private var onRefreshDevices: (() -> Void)?
 
@@ -66,7 +68,7 @@ final class LogController: NSObject, NSSearchFieldDelegate {
                 self.stop()
                 return
             }
-            if self.currentDevice?.identifies(device) == true, self.process?.isRunning == true { return }
+            if self.currentDevice?.identifies(device) == true, (self.process?.isRunning == true || self.isStarting) { return }
             self.start(device: device)
         }
         let topRow = UI.hstack([headerLabels, UI.spacer(), devicePicker, refresh], spacing: 8)
@@ -195,14 +197,45 @@ final class LogController: NSObject, NSSearchFieldDelegate {
     // MARK: - 采集控制
 
     func start(device: Device) {
+        stop()
+        isStarting = true
+        let generation = startGeneration
+        currentDevice = device
+        devicePicker.select(device)
+        if !lastQuery.isEmpty && queryField.stringValue.isEmpty {
+            queryField.stringValue = lastQuery
+        }
+        updateFavoriteButton()
+        textView.string = ""
+        textView.textColor = .textColor
+        packageStatus.isHidden = true
+        statusPill.set(.running, "正在连接 · \(device.label)")
+        stopButton.isEnabled = true
+
         let tool = device.isAndroid ? Paths.adb : Paths.hdc
-        let arguments = device.isAndroid
-            ? ["-s", device.serial, "logcat", "-v", "threadtime", "-v", "uid"]
-            : ["-t", device.serial, "hilog"]
-        startStream(tool: tool, arguments: arguments, device: device)
+        let timeArgs = device.isAndroid
+            ? ["-s", device.serial, "shell", "date", "+%m-%d_%H:%M:%S.000"]
+            : ["-t", device.serial, "shell", "date", "+%m-%d_%H:%M:%S.000"]
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let deviceTime = Shell.capture(tool, timeArgs)
+                .map { String(decoding: $0, as: UTF8.self) }
+                .flatMap(LogStartFilter.parseDeviceTimestamp)
+            let arguments: [String]
+            if device.isAndroid {
+                arguments = ["-s", device.serial, "logcat", "-T", "1", "-v", "threadtime", "-v", "uid"]
+            } else {
+                arguments = ["-t", device.serial, "hilog"]
+            }
+            DispatchQueue.main.async {
+                guard let self, self.startGeneration == generation else { return }
+                self.isStarting = false
+                self.startStream(tool: tool, arguments: arguments, device: device, sinceTimestamp: deviceTime)
+            }
+        }
     }
 
-    func startStream(tool: URL, arguments: [String], device: Device?) {
+    func startStream(tool: URL, arguments: [String], device: Device?, sinceTimestamp: String? = nil) {
         stop()
         currentDevice = device
         devicePicker.select(device)
@@ -239,15 +272,20 @@ final class LogController: NSObject, NSSearchFieldDelegate {
         history.removeAll()
         partial = Data()
         discardPartialLine = false
+        var startFilter = LogStartFilter(since: sinceTimestamp)
 
         DispatchQueue.global(qos: .userInitiated).async {
             let reader = pipe.fileHandleForReading
             while true {
                 let chunk = reader.availableData
                 if chunk.isEmpty { break }
-                logInbox.append(chunk)
+                let filtered = startFilter?.filter(chunk) ?? chunk
+                if !filtered.isEmpty { logInbox.append(filtered) }
             }
             proc.waitUntilExit()
+            if let diagnostics = startFilter?.finishDiagnostics(exitCode: proc.terminationStatus), !diagnostics.isEmpty {
+                logInbox.append(diagnostics)
+            }
             logInbox.finish(proc.terminationStatus)
         }
 
@@ -381,12 +419,19 @@ final class LogController: NSObject, NSSearchFieldDelegate {
     }
 
     func stopStreaming() {
+        if isStarting {
+            stop()
+            statusPill.set(.idle, "采集已停止")
+            return
+        }
         guard let process, process.isRunning else { return }
         statusPill.set(.running, "正在停止")
         process.terminate()
     }
 
     func stop() {
+        startGeneration += 1
+        isStarting = false
         if let process, process.isRunning { process.terminate() }
         lastQuery = queryText
         timer?.invalidate()

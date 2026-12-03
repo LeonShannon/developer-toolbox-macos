@@ -940,6 +940,21 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         let (stored, skipped, _) = inbox.drain()
         guard skipped, stored.count == 256 * 1024 else { exit(1) }
 
+        guard LogStartFilter.parseDeviceTimestamp("12-02_19:45:12.000\n") == "12-02 19:45:12.000",
+              LogStartFilter.parseDeviceTimestamp("12-02_19:45:12\r\n") == "12-02 19:45:12.000",
+              LogStartFilter.parseDeviceTimestamp("invalid") == nil,
+              var startFilter = LogStartFilter(since: "12-02 19:45:12.000") else { exit(1) }
+        let chunk1 = "--------- beginning of main\n12-02 19:45:11.999 100 200 I Tag: 旧日志\n12-02 19:45:12.000 100 200 I Tag: 新日志1\n12-02 19:45:12."
+        let chunk2 = "500 100 200 I Tag: 新日志2\n"
+        let out1 = String(decoding: startFilter.filter(Data(chunk1.utf8)), as: UTF8.self)
+        let out2 = String(decoding: startFilter.filter(Data(chunk2.utf8)), as: UTF8.self)
+        guard out1 + out2 == "12-02 19:45:12.000 100 200 I Tag: 新日志1\n12-02 19:45:12.500 100 200 I Tag: 新日志2\n",
+              LogStartFilter.isLineAtOrAfter("01-01 00:00:01.000 1 2 I T: new year", startTimestamp: "12-31 23:59:59.000", startMonth: 12) == true,
+              LogStartFilter.isLineAtOrAfter("12-31 23:59:59.000 1 2 I T: old year", startTimestamp: "01-01 00:00:01.000", startMonth: 1) == false else {
+            print("历史日志过滤自检失败")
+            exit(1)
+        }
+
         selectPage(.logs)
         logController.startStream(
             tool: Paths.shell,
