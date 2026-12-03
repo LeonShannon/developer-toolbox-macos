@@ -10,7 +10,8 @@ import tempfile
 import time
 from pathlib import Path
 
-ANDROID_CACHE_ROOTS = (".gradle", ".kotlin")
+ANDROID_CACHE_ROOTS = (".kotlin/errors",)
+DEFAULT_PROJECT_DAYS = 21
 HARMONY_CACHE_ROOTS = (".hvigor/cache", ".hvigor/project_caches")
 
 
@@ -98,11 +99,6 @@ def agent_caches(scope):
                   "GraphiteDawnCache", "GPUPersistentCache")
         return {"Codex": (root, tuple(str(Path(profile) / cache) for profile in profiles for cache in caches))}
     return {}
-
-
-def gradle_global_cache():
-    gradle_home = Path(os.environ.get("GRADLE_USER_HOME") or (Path.home() / ".gradle")).expanduser()
-    return {"Gradle 全局构建缓存": (gradle_home, ("caches/build-cache-1",))}
 
 
 def ignored_files(project, roots):
@@ -213,13 +209,12 @@ def preview_history(projects):
     print("清单包含当前输出。核对对应版本的安装包、符号表及验收记录后再处理。")
 
 
-def preview_all_caches(config):
+def preview_all_caches(config, project_days):
     sections = [
         ("Codex", agent_caches("codex"), False),
         ("OpenCode", agent_caches("opencode"), False),
         ("Android 项目", configured_projects(config, "Cache", "Android"), True),
         ("鸿蒙项目", configured_projects(config, "Cache", "Harmony"), True),
-        ("Gradle 全局构建缓存", gradle_global_cache(), False),
     ]
     grand_total = 0
     grand_groups = 0
@@ -234,7 +229,7 @@ def preview_all_caches(config):
             if not safe_is_dir(project):
                 continue
             try:
-                candidates, skipped = cache_candidates(project, roots, 0, require_git, snapshot=False)
+                candidates, skipped = cache_candidates(project, roots, project_days if require_git else 0, require_git, snapshot=False)
             except (OSError, subprocess.CalledProcessError) as error:
                 details.append(f"  无法扫描 {name}：{error}")
                 continue
@@ -255,8 +250,8 @@ def preview_all_caches(config):
                 print(line)
         grand_total += section_bytes
         grand_groups += section_groups
-    print(f"\n全部缓存合计：{grand_groups} 组，预计可释放约 {format_size(grand_total)}。")
-    print("请在下方选择对应卡片执行清理。")
+    print(f"\n日常清理合计：{grand_groups} 组，预计可释放约 {format_size(grand_total)}。")
+    print("Gradle 全局构建缓存单独预览，仅在磁盘紧张时手动清理。")
 
 
 def main():
@@ -273,10 +268,11 @@ def main():
     if args.days is not None and args.days < 0:
         parser.error("--days 不能为负数")
     config = Path(sys.argv[1])
+    project_days = DEFAULT_PROJECT_DAYS if args.days is None else args.days
     if args.cache == "all":
         if not args.preview:
             parser.error("--cache all 仅支持 --preview 模式")
-        preview_all_caches(config)
+        preview_all_caches(config, project_days)
         return
 
     project_cache = {"android": "Android", "harmony": "Harmony"}.get(args.cache)
@@ -297,7 +293,7 @@ def main():
         preview_history(projects)
         return
 
-    days = 0 if args.cache else (21 if args.days is None else args.days)
+    days = 0 if agent_cache else project_days
     plan = {}
     total_bytes = 0
     total_skipped_bytes = 0

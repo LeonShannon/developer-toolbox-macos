@@ -481,7 +481,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             stack.addFullWidth(makeAllCachePreviewCard())
             let sources = Card(spacing: 9)
             for (scope, title) in [("codex", "Codex"), ("opencode", "OpenCode"),
-                                   ("android", "Android 项目"), ("harmony", "鸿蒙项目"), ("gradle", "Gradle 全局缓存")] {
+                                   ("android", "Android 编译错误日志"), ("harmony", "鸿蒙项目"), ("gradle", "Gradle 全局构建缓存（磁盘紧张时）")] {
                 if !sources.arrangedSubviews.isEmpty { sources.addFullWidth(UI.separator()) }
                 let gradle = scope == "gradle"
                 let buttons = cleanupActions(tool: gradle ? .gradleCleanup : .cleanup, name: "清理" + title) {
@@ -624,11 +624,11 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     private func makeAllCachePreviewCard() -> Card {
         let card = Card()
         let heading = UI.cardHeader(
-            symbol: "magnifyingglass.circle.fill", title: "缓存总览",
-            detail: "先查看各来源占用的空间，再选择要清理的缓存。"
+            symbol: "magnifyingglass.circle.fill", title: "日常清理预览",
+            detail: "项目缓存按整组最近修改时间筛选，默认保留最近 21 天。Gradle 全局缓存单独预览。"
         )
-        let previewAll = ActionButton("预览全部", symbol: "eye", style: .prominent) { [weak self] in
-            self?.run(.cleanup, ["--preview", "--cache", "all"], name: "预览全部缓存")
+        let previewAll = ActionButton("预览日常清理", symbol: "eye", style: .prominent) { [weak self] in
+            self?.run(.cleanup, ["--preview", "--cache", "all"], name: "预览日常清理")
         }
         card.addFullWidth(UI.hstack([heading, UI.spacer(), previewAll], spacing: 10))
         card.addFullWidth(UI.note("点击下方任意「开始清理」后，需在输出框核对目录并输入 CLEAN 才会移至废纸篓。"))
@@ -639,7 +639,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         let card = Card()
         let picker = NSSegmentedControl(labels: ["全部", "超过 7 天", "超过 21 天"], trackingMode: .selectOne,
                                         target: nil, action: nil)
-        picker.selectedSegment = 0
+        picker.selectedSegment = 2
         picker.segmentStyle = .rounded
         picker.selectedSegmentBezelColor = UI.workbenchAccent
         picker.setAccessibilityLabel("清理时间范围")
