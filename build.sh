@@ -4,8 +4,21 @@ set -euo pipefail
 cd "$(dirname "$0")"
 app="开发工具箱.app"
 binary="$app/Contents/MacOS/DeveloperToolbox"
+scripts_dest="$app/Contents/Resources/Scripts"
 
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$scripts_dest"
+
+echo "正在打包内置脚本到 $scripts_dest..."
+for script in \
+    "Android Debug.command" \
+    "鸿蒙 Debug.command" \
+    "手机截图.command" \
+    "清理项目构建产物.command" \
+    "清理 Gradle 缓存.command" \
+    "upload_symbol.command" \
+    "toolbox-config.sh"; do
+    install -m 755 "$script" "$scripts_dest/$script"
+done
 
 echo "正在编译 Sources/*.swift..."
 xcrun swiftc -target "$(uname -m)-apple-macos13.0" -O Sources/*.swift -o "$binary"

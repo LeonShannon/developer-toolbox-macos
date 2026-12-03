@@ -1,5 +1,16 @@
 #!/bin/bash
-exec /usr/bin/env python3 - "$(dirname -- "${BASH_SOURCE[0]}")/toolbox.local.plist" "$@" 3<&0 <<'PY'
+script_dir="$(dirname -- "${BASH_SOURCE[0]}")"
+support_config="$HOME/Library/Application Support/DeveloperToolbox/toolbox.local.plist"
+if [[ -n "${TOOLBOX_CONFIG_PATH:-}" ]]; then
+    config_path="$TOOLBOX_CONFIG_PATH"
+elif [[ -f "$script_dir/toolbox.local.plist" ]]; then
+    config_path="$script_dir/toolbox.local.plist"
+elif [[ -f "$support_config" ]]; then
+    config_path="$support_config"
+else
+    config_path="$script_dir/toolbox.local.plist"
+fi
+exec /usr/bin/env python3 - "$config_path" "$@" 3<&0 <<'PY'
 import argparse
 import os
 import plistlib

@@ -1,6 +1,16 @@
 #!/bin/bash
 
-config="$(dirname -- "${BASH_SOURCE[0]}")/bugly.local.sh"
+script_dir="$(dirname -- "${BASH_SOURCE[0]}")"
+support_config="$HOME/Library/Application Support/DeveloperToolbox/bugly.local.sh"
+if [[ -n "${TOOLBOX_BUGLY_CONFIG_PATH:-}" ]]; then
+    config="$TOOLBOX_BUGLY_CONFIG_PATH"
+elif [ -f "$script_dir/bugly.local.sh" ]; then
+    config="$script_dir/bugly.local.sh"
+elif [ -f "$support_config" ]; then
+    config="$support_config"
+else
+    config="$script_dir/bugly.local.sh"
+fi
 if [ ! -f "$config" ]; then
     echo '请先按 README 创建 bugly.local.sh。'
     exit 2
