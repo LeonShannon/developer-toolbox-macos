@@ -103,7 +103,7 @@ enum Tool: String, CaseIterable {
 // MARK: - 页面
 
 enum Page: Int, CaseIterable {
-    case build, screenshot, logs, cleanup, upload, settings, localize
+    case build, screenshot, logs, cleanup, upload, settings
 
     var title: String {
         switch self {
@@ -113,7 +113,6 @@ enum Page: Int, CaseIterable {
         case .cleanup: "清理构建产物"
         case .upload: "上传符号"
         case .settings: "设置"
-        case .localize: "Antigravity"
         }
     }
 
@@ -125,7 +124,6 @@ enum Page: Int, CaseIterable {
         case .cleanup: "释放磁盘空间，移动前会先列出清单等待确认。"
         case .upload: "把混淆 mapping 上传到 Bugly，便于还原崩溃堆栈。"
         case .settings: "开发工具箱的偏好设置。"
-        case .localize: "更新客户端版本、应用授权补丁，或安装社区中文补丁。"
         }
     }
 
@@ -137,7 +135,6 @@ enum Page: Int, CaseIterable {
         case .cleanup: "trash.fill"
         case .upload: "arrow.up.doc.fill"
         case .settings: "gearshape.fill"
-        case .localize: "character.bubble.fill"
         }
     }
 
@@ -149,7 +146,6 @@ enum Page: Int, CaseIterable {
         case .cleanup: .systemOrange
         case .upload: .systemTeal
         case .settings: .systemGray
-        case .localize: .systemBlue
         }
     }
 
@@ -157,7 +153,7 @@ enum Page: Int, CaseIterable {
     static let sidebarLayout: [(section: String, pages: [Page])] = [
         ("构建与发布", [.build, .upload]),
         ("设备", [.screenshot, .logs]),
-        ("维护", [.cleanup, .localize, .settings]),
+        ("维护", [.cleanup, .settings]),
     ]
 }
 

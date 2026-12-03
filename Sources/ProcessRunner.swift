@@ -108,8 +108,7 @@ final class ProcessRunner {
         container.addFullWidth(card)
     }
 
-    func run(_ url: URL, arguments: [String], name: String, workingDirectory: URL, needsConfirmation: Bool,
-             confirmsLocalization: Bool = false) {
+    func run(_ url: URL, arguments: [String], name: String, workingDirectory: URL, needsConfirmation: Bool) {
         guard activeProcess == nil else {
             onAlert?("仍有任务在运行", "请等待当前任务结束或先停止它。")
             return
@@ -140,7 +139,7 @@ final class ProcessRunner {
         outputView.string = ""
         outputView.textColor = .textColor
         statusPill.set(.running, "执行中 · \(name)")
-        stopButton.isHidden = confirmsLocalization
+        stopButton.isHidden = false
 
         do {
             try process.run()
@@ -175,14 +174,14 @@ final class ProcessRunner {
                     pending = Data(pending.suffix(from: lastLine + 1))
                     DispatchQueue.main.async {
                         self?.handleOutputChunk(text, isErrorStream: isErrorStream,
-                                                needsConfirmation: needsConfirmation, confirmsLocalization: confirmsLocalization)
+                                                needsConfirmation: needsConfirmation)
                     }
                 }
                 let tail = String(decoding: pending, as: UTF8.self)
                 if !tail.isEmpty {
                     DispatchQueue.main.async {
                         self?.handleOutputChunk(tail, isErrorStream: isErrorStream,
-                                                needsConfirmation: needsConfirmation, confirmsLocalization: confirmsLocalization)
+                                                needsConfirmation: needsConfirmation)
                     }
                 }
             }
@@ -235,8 +234,7 @@ final class ProcessRunner {
         }
     }
 
-    private func handleOutputChunk(_ text: String, isErrorStream: Bool, needsConfirmation: Bool,
-                                   confirmsLocalization: Bool) {
+    private func handleOutputChunk(_ text: String, isErrorStream: Bool, needsConfirmation: Bool) {
         if !hasRealOutput {
             hasRealOutput = true
             copyOutputButton.isEnabled = true
@@ -258,25 +256,7 @@ final class ProcessRunner {
                 stderrTextRanges.append(range)
             }
         }
-        if confirmsLocalization, !isErrorStream, confirmationInput != nil,
-           let prompt = lines.first(where: { $0 == "等待确认安装汉化补丁" || $0 == "等待确认更新客户端" }) {
-            let isUpdate = prompt == "等待确认更新客户端"
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            if isUpdate {
-                alert.messageText = "更新 Antigravity 并重新打补丁？"
-                alert.informativeText = "将把 /Applications/Antigravity.app 替换为官方最新版，并重新应用授权补丁。补丁会使客户端签名变为 ad-hoc，内置自动更新从此不可用，后续升级请继续使用本功能。旧版本会保留在应用支持目录，便于回滚。请先保存工作，确认后会关闭 Antigravity。"
-                alert.addButton(withTitle: "取消")
-                alert.addButton(withTitle: "确认更新")
-                finishConfirmation(alert.runModal() == .alertSecondButtonReturn ? "确认更新" : nil)
-            } else {
-                alert.messageText = "安装 Antigravity 汉化补丁？"
-                alert.informativeText = "替换 app.asar 会使 Google 原始代码签名校验失败，macOS 可能阻止启动。可用工具箱保存的原版备份或 Google 官方完整安装包恢复。请先保存工作，确认后会关闭并重启 Antigravity。"
-                alert.addButton(withTitle: "取消")
-                alert.addButton(withTitle: "确认安装")
-                finishConfirmation(alert.runModal() == .alertSecondButtonReturn ? "确认安装" : nil)
-            }
-        } else if needsConfirmation, text.contains("输入 CLEAN 移到废纸篓") {
+        if needsConfirmation, text.contains("输入 CLEAN 移到废纸篓") {
             confirmationRow.isHidden = false
             confirmationField.window?.makeFirstResponder(confirmationField)
         }
