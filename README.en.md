@@ -4,12 +4,12 @@
 
 **Write code with Agents. Run on real devices with Developer Toolbox.**
 
-A lightweight macOS menu bar & desktop utility for Android and HarmonyOS developers. After editing code, pick a connected device to build, install, and launch your app—or take a screenshot and inspect logs by package name—without keeping Android Studio or DevEco Studio open in the background.
+A lightweight macOS menu bar & desktop utility for Android and HarmonyOS developers. After editing code, pick a connected device to build, install, and launch your app—copy structured build errors straight back to your coding agent, or take screenshots and inspect live logs by package name—without keeping Android Studio or DevEco Studio open in the background.
 
 > [!NOTE]
 > The app itself is lightweight, while project builds still rely on your local toolchains and SDKs (Gradle / JDK / Android SDK or DevEco Studio / Hvigor).
 
-![Developer Toolbox Build view showing Android and HarmonyOS Debug/Release actions, top device & build-mode bar, and execution output panel](docs/images/build.png)
+![Developer Toolbox Build & Run view showing the top Run-on-Device bar, Android and HarmonyOS build actions, and bottom Build Output panel](docs/images/build.png)
 
 *Screenshot of the public release UI; devices shown at the top are demo entries.*
 
@@ -18,17 +18,38 @@ A lightweight macOS menu bar & desktop utility for Android and HarmonyOS develop
 ## Features
 
 - **Build & Run on Real Devices**
-  - Trigger **Android (APK)** and **HarmonyOS (HAP)** Debug / Release builds, then install and launch directly from the top bar.
-  - Build artifacts standalone and reveal them in Finder when you only need to share a package.
-  - Quickly summon the main window from a persistent macOS menu bar icon.
+  - Trigger **Android (APK)** and **HarmonyOS (HAP)** Debug / Release builds, or use the top **Run on Device** bar (with adaptive radio/dropdown device switching) to build, install, and launch in one click.
+  - Build packages standalone, reveal the generated APK/HAP in Finder right from the output bar, or open Debug / Release / Mapping / Channel output folders (with optional Android channel repackaging).
+  - Summon the window anytime from the macOS menu bar, toggle **Launch at Login** in Settings, switch pages with `⌘1`–`⌘7` or refresh devices with `⌘R`, and cleanly terminate running child tasks when quitting the app.
+- **Build Output & Copy Errors for AI**
+  - The bottom **Build Output / Execution Output** panel automatically fills remaining vertical space, supporting live streaming, task cancellation, full-output copy, and clear.
+  - Automatically highlights error lines on failure, jumps to the first error, and offers one-click **Copy for AI** (bundling task metadata, exit code, error summary, and trailing output context).
 - **Screenshots & Device Logs**
   - **Device Screenshot**: Capture the connected device screen straight to your clipboard, with an option to save the latest capture to Desktop.
-  - **Device Logs**: Stream live `logcat` and `hilog` output, filter by app (`package:mine`), tag, log level, or keyword, and bookmark frequent filters.
-- **Artifact Inventory & Safe Cleanup**
-  - **History Inventory**: Read-only scan of historical build output directories and disk usage.
-  - **Safe Cleanup**: Preview reclaimable directories first and move eligible items to **Trash** only after confirmation (never `rm -rf`).
-- **Release & Productivity Utilities**
-  - **Symbol Upload**: Upload Bugly mapping files by app version.
+  - **Device Logs**: Stream live `logcat` and `hilog` starting from the device's current timestamp (skipping stale buffered logs). **Compact View** is enabled by default, with `package:mine`, `tag:`, `level:`, `message:` filtering, `⌘F` in-log search, and saved filter bookmarks.
+- **Artifact Inventory & Cache Cleanup**
+  - **Artifact Cleanup**: Read-only disk usage inventory of historical build outputs, plus time-filtered (`All` / `> 7 days` / `> 21 days`, defaulting to `> 21 days`) project build directory cleanup.
+  - **Cache Cleanup**: One-click **Daily Cleanup Preview** covering **Codex**, **OpenCode**, **Android compile error logs** (`.kotlin/errors`), and **HarmonyOS project caches** (`.hvigor/cache`, `.hvigor/project_caches`, retaining the last 21 days by default), plus standalone preview and cleanup for **Gradle global build cache** when disk space is tight.
+  - **Safety Guardrails**: Every cleanup previews reclaimable space first, requires typing `CLEAN` to confirm, re-verifies directory state, and moves eligible items to **Trash** (never `rm -rf`).
+- **Release Utilities**
+  - **Symbol Upload**: Upload Bugly mapping files by app version (using the default Release directory or a selected file/folder), reading the App Key securely from macOS Keychain.
+
+---
+
+## More Screenshots
+
+<details>
+<summary>View Device Logs & Cache Cleanup screenshots (click to expand)</summary>
+
+**Device Logs**
+
+![Developer Toolbox Device Logs view showing device selector, filter bar, bookmarks, compact view toggle, and log viewer](docs/images/logs.png)
+
+**Cache Cleanup**
+
+![Developer Toolbox Cache Cleanup view showing Daily Cleanup Preview and individual cleanup actions for Codex, OpenCode, Android compile error logs, HarmonyOS project caches, and Gradle global build cache](docs/images/cache-cleanup.png)
+
+</details>
 
 ---
 
@@ -110,12 +131,12 @@ plutil -lint toolbox.local.plist
 
 ### Cleanup Guardrails
 
-Cleanup only moves a directory group to Trash when **all** of the following checks pass:
+Project directory cleanup only moves a directory group to Trash when **all** of the following checks pass:
 
 1. The project path is a valid Git worktree root.
 2. Candidate files are ignored by `.gitignore` and untracked by Git.
-3. The directory group matches the selected age filter (All / > 7 days / > 21 days unmodified; skipped groups report their size and reason).
-4. You review the preview and confirm explicitly.
+3. The directory group matches the selected age filter (`All` / `> 7 days` / `> 21 days` unmodified, defaulting to `> 21 days`; skipped groups report their size and reason).
+4. You review the preview, type `CLEAN` to confirm, and the directory state remains unchanged before moving.
 
 ---
 
@@ -148,6 +169,18 @@ In macOS Keychain Access, create a password item in the login keychain. Set the 
 ├── *.command                    # Underlying task scripts (also runnable standalone)
 └── docs/images/                 # Screenshots referenced by README
 ```
+
+---
+
+## Changelog
+
+- **2026-12-03** · **Upgraded Cache & Artifact Cleanup**: Added a dedicated **Cache Cleanup** page with **Daily Cleanup Preview** (Codex, OpenCode, Android compile error logs, HarmonyOS project caches, plus standalone Gradle global build cache), defaulted project retention to 21 days, and reduced scan memory usage.
+- **2026-12-03** · **Compact Device Logs & Skip Stale History**: Filtered out historical buffered logs on stream start using the device's current timestamp, and enabled **Compact View** by default.
+- **2026-12-03** · **Keychain-Backed Bugly Symbol Upload**: Migrated Bugly App Key storage to macOS login Keychain (`developer-toolbox-macos.bugly`) and exited cleanly when the version prompt is closed.
+- **2026-12-03** · **Unified Workbench Background & Adaptive Output Panel**: Unified native macOS window material across all pages, expanded the output panel to fill remaining height, and added error highlighting, jump-to-first-error, and **Copy for AI**.
+- **2026-12-03** · **Upgraded Run Bar & Subprocess Cleanup**: Upgraded the top **Run on Device** bar with adaptive device switching and one-click **Install & Launch**, and ensured quitting cleanly terminates running child tasks.
+
+For the full history, see [CHANGELOG.en.md](CHANGELOG.en.md).
 
 ---
 
