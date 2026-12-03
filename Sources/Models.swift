@@ -55,7 +55,7 @@ enum Tool: String, CaseIterable {
         case .android: "打包 Android APK"
         case .harmony: "打包鸿蒙 HAP"
         case .gradleCleanup: "预览 Gradle 全局构建缓存，确认后移到废纸篓"
-        case .cleanup: "扫描 已配置项目中超过 21 天的可重建目录，确认后移到废纸篓"
+        case .cleanup: "扫描已配置项目中可重建的构建目录（受 Git 忽略校验保护），确认后移到废纸篓"
         case .screenshot: "截取 Android 或鸿蒙手机的当前屏幕，自动复制到剪贴板"
         case .uploadSymbol: "将指定版本的 mapping 上传到 Bugly"
         }
@@ -103,7 +103,7 @@ enum Tool: String, CaseIterable {
 // MARK: - 页面
 
 enum Page: Int, CaseIterable {
-    case build, screenshot, logs, cleanup, upload, settings
+    case build, screenshot, logs, cleanup, upload, settings, cacheCleanup
 
     var title: String {
         switch self {
@@ -111,6 +111,7 @@ enum Page: Int, CaseIterable {
         case .screenshot: "手机截图"
         case .logs: "设备日志"
         case .cleanup: "清理构建产物"
+        case .cacheCleanup: "清理缓存"
         case .upload: "上传符号"
         case .settings: "设置"
         }
@@ -122,6 +123,7 @@ enum Page: Int, CaseIterable {
         case .screenshot: "截取已连接手机的当前屏幕。"
         case .logs: "实时查看 logcat / hilog，支持组合筛选与收藏。"
         case .cleanup: "释放磁盘空间，移动前会先列出清单等待确认。"
+        case .cacheCleanup: "查看可重建缓存的占用空间，确认后移到废纸篓。"
         case .upload: "把混淆 mapping 上传到 Bugly，便于还原崩溃堆栈。"
         case .settings: "开发工具箱的偏好设置。"
         }
@@ -133,6 +135,7 @@ enum Page: Int, CaseIterable {
         case .screenshot: "camera.viewfinder"
         case .logs: "list.bullet.rectangle.fill"
         case .cleanup: "trash.fill"
+        case .cacheCleanup: Tool.gradleCleanup.symbol
         case .upload: "arrow.up.doc.fill"
         case .settings: "gearshape.fill"
         }
@@ -144,6 +147,7 @@ enum Page: Int, CaseIterable {
         case .screenshot: .systemPurple
         case .logs: .systemIndigo
         case .cleanup: .systemOrange
+        case .cacheCleanup: Tool.gradleCleanup.tint
         case .upload: .systemTeal
         case .settings: .systemGray
         }
@@ -153,7 +157,7 @@ enum Page: Int, CaseIterable {
     static let sidebarLayout: [(section: String, pages: [Page])] = [
         ("构建与发布", [.build, .upload]),
         ("设备", [.screenshot, .logs]),
-        ("维护", [.cleanup, .settings]),
+        ("维护", [.cleanup, .cacheCleanup, .settings]),
     ]
 }
 

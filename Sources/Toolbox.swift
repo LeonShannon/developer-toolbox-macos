@@ -404,6 +404,16 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         case .cleanup:
             stack.addFullWidth(makeBuildHistoryCard())
             stack.addFullWidth(makeCleanupCard())
+        case .cacheCleanup:
+            stack.addFullWidth(makeAllCachePreviewCard())
+            for (scope, title) in [
+                ("codex", "Codex"),
+                ("opencode", "OpenCode"),
+                ("android", "Android 项目"),
+                ("harmony", "鸿蒙项目"),
+            ] {
+                stack.addFullWidth(makeCleanupCard(cache: (scope, title)))
+            }
             stack.addFullWidth(makeCleanupCard(.gradleCleanup))
         case .upload:
             stack.addFullWidth(makeUploadCard())
@@ -513,16 +523,61 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         return card
     }
 
-    private func makeCleanupCard(_ tool: Tool = .cleanup) -> Card {
+    private func makeAllCachePreviewCard() -> Card {
         let card = Card()
-        card.addFullWidth(UI.cardHeader(symbol: tool.symbol, tint: tool.tint, title: tool.title, detail: tool.detail))
-
-        let preview = ActionButton("仅预览", symbol: "eye") { [weak self] in self?.run(tool, ["--preview"]) }
-        let clean = ActionButton("开始清理", symbol: "trash", style: .destructive) { [weak self] in
-            self?.run(tool, ["--confirm-stdin"])
+        card.addFullWidth(UI.cardHeader(
+            symbol: "magnifyingglass.circle.fill", tint: .systemBlue, title: "缓存总览",
+            detail: "一键盘点所有可重建缓存的占用空间，再按需在下方选择清理。"
+        ))
+        let previewAll = ActionButton("一键预览全部缓存", symbol: "eye") { [weak self] in
+            self?.run(.cleanup, ["--preview", "--cache", "all"], name: "预览全部缓存")
         }
-        card.addFullWidth(UI.hstack([preview, clean], spacing: 10))
-        card.addFullWidth(UI.note("点击「开始清理」后，请在下方输出框核对目录并输入 CLEAN 确认。"))
+        card.addFullWidth(UI.hstack([previewAll, UI.spacer()], spacing: 10))
+        card.addFullWidth(UI.note("点击下方任意「开始清理」后，需在输出框核对目录并输入 CLEAN 才会移至废纸篓。"))
+        return card
+    }
+
+    private func makeCleanupCard(_ tool: Tool = .cleanup, cache: (scope: String, title: String)? = nil) -> Card {
+        let card = Card()
+        let title = cache.map { "清理 \($0.title) 缓存" }
+        let baseArguments = cache.map { ["--cache", $0.scope] } ?? []
+        let isBuildCleanup = tool == .cleanup && cache == nil
+        let appearance = cache == nil ? tool : .gradleCleanup
+        card.addFullWidth(UI.cardHeader(
+            symbol: appearance.symbol, tint: appearance.tint, title: title ?? tool.title,
+            detail: cache == nil ? tool.detail : "预览可重建缓存，确认后移到废纸篓。"
+        ))
+
+        var agePicker: NSSegmentedControl?
+        if isBuildCleanup {
+            let picker = NSSegmentedControl(labels: ["全部", "超过 7 天", "超过 21 天"], trackingMode: .selectOne,
+                                            target: nil, action: nil)
+            picker.selectedSegment = 0
+            picker.segmentStyle = .rounded
+            picker.setAccessibilityLabel("清理时间范围")
+            agePicker = picker
+            card.addFullWidth(UI.hstack([
+                UI.label("时间范围", size: 12, weight: .medium, color: .secondaryLabelColor),
+                picker,
+                UI.spacer(),
+            ], spacing: 10))
+        }
+
+        let resolvedArguments: () -> [String] = {
+            guard let picker = agePicker else { return baseArguments }
+            let days = [0, 7, 21][max(0, min(picker.selectedSegment, 2))]
+            return baseArguments + ["--days", String(days)]
+        }
+        let preview = ActionButton("仅预览", symbol: "eye") { [weak self] in
+            self?.run(tool, ["--preview"] + resolvedArguments(), name: title)
+        }
+        let clean = ActionButton("开始清理", symbol: "trash", style: .destructive) { [weak self] in
+            self?.run(tool, ["--confirm-stdin"] + resolvedArguments(), name: title)
+        }
+        card.addFullWidth(UI.hstack([preview, clean, UI.spacer()], spacing: 10))
+        if isBuildCleanup {
+            card.addFullWidth(UI.note("点击「开始清理」后，请在下方输出框核对目录并输入 CLEAN 确认。"))
+        }
         return card
     }
 
@@ -628,15 +683,15 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         scriptsDirectory.appendingPathComponent(tool.scriptName).appendingPathExtension("command")
     }
 
-    private func run(_ tool: Tool, _ arguments: [String]) {
+    private func run(_ tool: Tool, _ arguments: [String], name: String? = nil) {
         let url = scriptURL(tool)
         guard FileManager.default.isExecutableFile(atPath: url.path) else {
             showAlert("无法运行 \(tool.scriptName)", "请确认脚本存在且可执行。\n\(url.path)")
             return
         }
-        runner.run(url, arguments: arguments, name: tool.displayName(arguments: arguments),
+        runner.run(url, arguments: arguments, name: name ?? tool.displayName(arguments: arguments),
                    workingDirectory: scriptsDirectory,
-                   needsConfirmation: arguments == ["--confirm-stdin"])
+                   needsConfirmation: arguments.contains("--confirm-stdin"))
     }
 
     private func refreshDevices() {

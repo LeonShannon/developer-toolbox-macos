@@ -114,7 +114,7 @@ Cleanup only moves a directory group to Trash when **all** of the following chec
 
 1. The project path is a valid Git worktree root.
 2. Candidate files are ignored by `.gitignore` and untracked by Git.
-3. The entire group has been unmodified for more than **21 days**.
+3. The directory group matches the selected age filter (All / > 7 days / > 21 days unmodified; skipped groups report their size and reason).
 4. You review the preview and confirm explicitly.
 
 ---

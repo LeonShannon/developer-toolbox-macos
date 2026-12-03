@@ -1,6 +1,17 @@
 #!/bin/bash
 set -euo pipefail
 
+mode="interactive"
+case "${1:-}" in
+    "") ;;
+    --preview) mode="preview" ;;
+    --confirm-stdin) mode="stdin" ;;
+    *)
+        printf '不支持的参数：%s\n' "$1" >&2
+        exit 2
+        ;;
+esac
+
 gradle_dir=${GRADLE_USER_HOME:-"$HOME/.gradle"}
 cache="$gradle_dir/caches/build-cache-1"
 if [[ ! -d "$cache" || -L "$cache" ]]; then
@@ -8,9 +19,14 @@ if [[ ! -d "$cache" || -L "$cache" ]]; then
     exit 0
 fi
 
+if [[ -z "$(/bin/ls -A "$cache" 2>/dev/null)" ]]; then
+    printf '构建缓存目录为空：%s\n' "$cache"
+    exit 0
+fi
+
 identity=$(/usr/bin/stat -f '%d:%i:%m:%c' "$cache")
 /usr/bin/du -sh "$cache"
-[[ "${1:-}" != --preview ]] || exit 0
+[[ "$mode" != preview ]] || exit 0
 
 printf '请先结束正在运行的 Gradle 构建和 IDE 同步。移动后，下次构建可能变慢。\n'
 printf '输入 CLEAN 移到废纸篓，直接回车取消：\n'

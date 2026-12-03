@@ -3,14 +3,35 @@ exec /usr/bin/env python3 - "$(dirname -- "${BASH_SOURCE[0]}")/toolbox.local.pli
 import argparse
 import os
 import plistlib
-import sys
-from pathlib import Path
 import stat
 import subprocess
+import sys
 import tempfile
 import time
+from pathlib import Path
 
-def configured_projects(path, mode):
+ANDROID_CACHE_ROOTS = (".gradle", ".kotlin")
+HARMONY_CACHE_ROOTS = (".hvigor/cache", ".hvigor/project_caches")
+
+
+def format_size(num_bytes):
+    if num_bytes >= 1024 ** 3:
+        return f"{num_bytes / (1024 ** 3):.2f} GiB"
+    if num_bytes >= 1024 ** 2:
+        return f"{num_bytes / (1024 ** 2):.1f} MiB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.1f} KiB"
+    return f"{num_bytes} B"
+
+
+def safe_is_dir(path):
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def configured_projects(path, mode, selected=None):
     if not path.is_file():
         return {}
     with path.open("rb") as config:
@@ -18,12 +39,39 @@ def configured_projects(path, mode):
     projects = {}
     for name in ("Android", "Harmony", "Extra"):
         location = values.get(f"{name}Project", "")
-        roots = values.get(f"{name}{mode}Directories", [])
-        if not location or not roots:
+        if not location:
             continue
         project = Path(location).expanduser()
         if not project.is_absolute() or ".." in project.parts or project == Path(project.anchor):
             raise ValueError(f"{name}Project 必须指向具体项目的绝对路径。")
+
+        if mode == "Cache":
+            if selected == "Android":
+                if name == "Harmony":
+                    continue
+                if name == "Extra" and not any(safe_is_dir(project / r) for r in ANDROID_CACHE_ROOTS):
+                    continue
+                roots = list(ANDROID_CACHE_ROOTS)
+            elif selected == "Harmony":
+                if name == "Android":
+                    continue
+                if name == "Extra" and not any(safe_is_dir(project / r) for r in HARMONY_CACHE_ROOTS):
+                    continue
+                roots = list(HARMONY_CACHE_ROOTS)
+            else:
+                if name == "Android":
+                    roots = list(ANDROID_CACHE_ROOTS)
+                elif name == "Harmony":
+                    roots = list(HARMONY_CACHE_ROOTS)
+                else:
+                    roots = [r for r in (*ANDROID_CACHE_ROOTS, *HARMONY_CACHE_ROOTS) if safe_is_dir(project / r)]
+        else:
+            if selected and name != selected:
+                continue
+            roots = values.get(f"{name}{mode}Directories", [])
+
+        if not roots:
+            continue
         if not isinstance(roots, list) or any(
             not isinstance(root, str) or not Path(root).parts or Path(root).is_absolute()
             or any(part in (".", "..", ".git") for part in root.split("/"))
@@ -34,7 +82,27 @@ def configured_projects(path, mode):
     return projects
 
 
-AGE_SECONDS = 21 * 86400
+def agent_caches(scope):
+    home = Path.home()
+    if scope == "opencode":
+        cache_home = Path(os.environ.get("XDG_CACHE_HOME", ""))
+        if not cache_home.is_absolute() or cache_home == Path(cache_home.anchor) or ".." in cache_home.parts:
+            cache_home = home / ".cache"
+        return {"OpenCode": (cache_home, ("opencode",))}
+    if scope == "codex":
+        root = home / "Library/Application Support/Codex"
+        profiles = ("", "Default", "codex-browser-app",
+                    "Default/Partitions/codex-browser-app",
+                    "Default/Partitions/codex-mcp-app-sandbox%3Ashared")
+        caches = ("Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache",
+                  "GraphiteDawnCache", "GPUPersistentCache")
+        return {"Codex": (root, tuple(str(Path(profile) / cache) for profile in profiles for cache in caches))}
+    return {}
+
+
+def gradle_global_cache():
+    gradle_home = Path(os.environ.get("GRADLE_USER_HOME") or (Path.home() / ".gradle")).expanduser()
+    return {"Gradle 全局构建缓存": (gradle_home, ("caches/build-cache-1",))}
 
 
 def ignored_files(project, roots):
@@ -52,45 +120,78 @@ def ignored_files(project, roots):
 
 
 def tree_state(project, relative, ignored):
-    """记录整组目录的身份和时间，确认后复核，避免拆散构建输出。"""
+    """记录整组目录的身份和时间，确认后复核，避免拆散构建输出。
+
+    返回 (entries, size_bytes, newest_mtime_ns, reason)。
+    当目录不可清理时 entries 为 None，reason 说明跳过原因。
+    """
     root = project / relative
-    if any(path.is_symlink() for path in (root, *root.parents)) or not root.is_dir():
-        return None
+    if any(path.is_symlink() for path in (root, *root.parents)):
+        return None, 0, 0, "路径包含符号链接"
+    if not root.is_dir():
+        return None, 0, 0, "目录不存在"
     entries = {}
     pending = [root]
+    size_bytes = 0
+    file_count = 0
+    newest_mtime_ns = 0
+    unignored_sample = None
     try:
         while pending:
             path = pending.pop()
             info = path.lstat()
             if stat.S_ISDIR(info.st_mode):
                 pending.extend(path.iterdir())
-            elif not stat.S_ISREG(info.st_mode) or str(path.relative_to(project)) not in ignored:
-                return None
+            elif stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                if ignored is not None and str(path.relative_to(project)) not in ignored:
+                    if unignored_sample is None:
+                        unignored_sample = str(path.relative_to(project))
+                file_count += 1
+                if stat.S_ISREG(info.st_mode):
+                    size_bytes += info.st_size
+                if info.st_mtime_ns > newest_mtime_ns:
+                    newest_mtime_ns = info.st_mtime_ns
+            else:
+                return None, size_bytes, newest_mtime_ns, "包含特殊设备/管道文件"
             entries[path] = (info.st_dev, info.st_ino, info.st_mode, info.st_size,
                              info.st_mtime_ns, info.st_ctime_ns)
     except (FileNotFoundError, NotADirectoryError):
-        return None
-    return entries
+        return None, 0, 0, "扫描期间目录发生变化"
+    if file_count == 0:
+        return None, 0, 0, "目录为空"
+    if unignored_sample is not None:
+        return None, size_bytes, newest_mtime_ns, f"含未被 Git 忽略的文件（如 {unignored_sample}）"
+    return entries, size_bytes, newest_mtime_ns, None
 
 
-def project_candidates(project, roots, cutoff):
-    existing = [root for root in roots if (project / root).is_dir()]
+def cache_candidates(project, roots, days, require_git):
+    existing = [root for root in roots if safe_is_dir(project / root)]
     if not existing:
-        return {}
-    ignored = ignored_files(project, existing)
+        return {}, []
+    ignored = ignored_files(project, existing) if require_git else None
+    now_ns = time.time_ns()
+    cutoff = now_ns - days * 86400 * 10**9 if days > 0 else None
     candidates = {}
+    skipped = []
     for relative in existing:
-        state = tree_state(project, relative, ignored)
-        if state and all(item[4] < cutoff for item in state.values()):
-            candidates[relative] = state
-    return candidates
+        state, size_bytes, newest_mtime_ns, reason = tree_state(project, relative, ignored)
+        if state is None:
+            if reason != "目录为空":
+                skipped.append((relative, size_bytes, reason))
+            continue
+        if cutoff is not None and newest_mtime_ns >= cutoff:
+            age_days = max(0.0, (now_ns - newest_mtime_ns) / (86400 * 10**9))
+            skipped.append((relative, size_bytes, f"{age_days:.1f} 天前修改，未满 {days} 天"))
+            continue
+        candidates[relative] = (state, size_bytes)
+    return candidates, skipped
 
 
 def preview_history(projects):
     for name, (project, roots) in projects.items():
         print(f"{name}  ·  {project}", flush=True)
-        if not project.is_dir():
-            print("  项目目录不存在。")
+        if not safe_is_dir(project):
+            print("  项目目录不存在或无权访问。")
             continue
         found = False
         for relative in roots:
@@ -104,53 +205,134 @@ def preview_history(projects):
                 kib = int(usage.split(maxsplit=1)[0])
                 if kib == 0:
                     continue
-                size = f"{kib / 1024:.1f} MiB" if kib >= 1024 else f"{kib} KiB"
-                print(f"  {size:>12}  {item.relative_to(project)}")
+                print(f"  {format_size(kib * 1024):>12}  {item.relative_to(project)}")
                 found = True
         if not found:
             print("  未发现占用磁盘空间的历史产物。")
     print("清单包含当前输出。核对对应版本的安装包、符号表及验收记录后再处理。")
 
 
+def preview_all_caches(config):
+    sections = [
+        ("Codex", agent_caches("codex"), False),
+        ("OpenCode", agent_caches("opencode"), False),
+        ("Android 项目", configured_projects(config, "Cache", "Android"), True),
+        ("鸿蒙项目", configured_projects(config, "Cache", "Harmony"), True),
+        ("Gradle 全局构建缓存", gradle_global_cache(), False),
+    ]
+    grand_total = 0
+    grand_groups = 0
+    for title, projects, require_git in sections:
+        if not projects:
+            print(f"{title}：未配置")
+            continue
+        section_bytes = 0
+        section_groups = 0
+        details = []
+        for name, (project, roots) in projects.items():
+            if not safe_is_dir(project):
+                continue
+            try:
+                candidates, skipped = cache_candidates(project, roots, 0, require_git)
+            except (OSError, subprocess.CalledProcessError) as error:
+                details.append(f"  无法扫描 {name}：{error}")
+                continue
+            for relative, (_, size) in candidates.items():
+                label = f"{name}/{relative}" if len(projects) > 1 else relative
+                details.append(f"  {format_size(size):>10}  {label}")
+                section_bytes += size
+                section_groups += 1
+            for relative, size, reason in skipped:
+                label = f"{name}/{relative}" if len(projects) > 1 else relative
+                size_hint = f"（{format_size(size)}）" if size > 0 else ""
+                details.append(f"  [跳过] {label}{size_hint}：{reason}")
+        if section_groups == 0 and not details:
+            print(f"{title}：无可清理缓存")
+        else:
+            print(f"{title}：{section_groups} 组，共 {format_size(section_bytes)}")
+            for line in details:
+                print(line)
+        grand_total += section_bytes
+        grand_groups += section_groups
+    print(f"\n全部缓存合计：{grand_groups} 组，预计可释放约 {format_size(grand_total)}。")
+    print("请在下方选择对应卡片执行清理。")
+
+
 def main():
-    parser = argparse.ArgumentParser(description="清理已配置项目中超过 21 天的可重建构建目录。")
+    parser = argparse.ArgumentParser(description="清理已配置项目的可重建构建目录或缓存。")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--preview", action="store_true", help="只预览，无交互")
     mode.add_argument("--confirm-stdin", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--history", action="store_true", help="查看安装包、符号表和发布回归批次")
+    parser.add_argument("--cache", choices=("all", "codex", "opencode", "android", "harmony"))
+    parser.add_argument("--days", type=int, default=None, help="仅清理超过指定天数未修改的目录（0 表示不限时间）")
     args = parser.parse_args(sys.argv[2:])
-    projects = configured_projects(Path(sys.argv[1]), "History" if args.history else "Cleanup")
+    if args.history and args.cache:
+        parser.error("--history 和 --cache 不能一起使用")
+    if args.days is not None and args.days < 0:
+        parser.error("--days 不能为负数")
+    config = Path(sys.argv[1])
+    if args.cache == "all":
+        if not args.preview:
+            parser.error("--cache all 仅支持 --preview 模式")
+        preview_all_caches(config)
+        return
+
+    project_cache = {"android": "Android", "harmony": "Harmony"}.get(args.cache)
+    agent_cache = args.cache and not project_cache
+    if agent_cache:
+        projects = agent_caches(args.cache)
+    elif project_cache:
+        projects = configured_projects(config, "Cache", project_cache)
+    else:
+        projects = configured_projects(config, "History" if args.history else "Cleanup")
     if not projects:
-        print("请在 toolbox.local.plist 中配置项目路径和对应的目录列表。")
+        if project_cache:
+            print(f"请在 toolbox.local.plist 中配置 {project_cache}Project。")
+        else:
+            print("请在 toolbox.local.plist 中配置项目路径和对应的目录列表。")
         return
     if args.history:
         preview_history(projects)
         return
-    cutoff = time.time_ns() - AGE_SECONDS * 10**9
+
+    days = 0 if args.cache else (21 if args.days is None else args.days)
     plan = {}
     total_bytes = 0
+    total_skipped_bytes = 0
+    total_skipped_count = 0
     for name, (project, roots) in projects.items():
-        if not project.is_dir():
-            print(f"找不到项目，跳过 {name}。")
+        if not safe_is_dir(project):
+            print(f"找不到或无权访问项目，跳过 {name}。")
             continue
         try:
-            candidates = project_candidates(project, roots, cutoff)
+            candidates, skipped = cache_candidates(project, roots, days, not agent_cache)
         except (OSError, subprocess.CalledProcessError) as error:
             print(f"无法扫描 {name}：{error}")
             continue
-        print(f"{name}：{len(candidates)} 组")
-        for relative, state in candidates.items():
-            size = sum(item[3] for item in state.values() if stat.S_ISREG(item[2]))
-            print(f"  {relative}  {size / 1048576:.1f} MiB")
+        print(f"{name}：{len(candidates)} 组" + (f" · {project}" if args.cache else ""))
+        for relative, (state, size) in candidates.items():
+            print(f"  {format_size(size):>10}  {relative}")
             total_bytes += size
             plan[(name, relative)] = state
+        for relative, size, reason in skipped:
+            size_hint = f"（{format_size(size)}）" if size > 0 else ""
+            print(f"  [跳过] {relative}{size_hint}：{reason}")
+            total_skipped_bytes += size
+            total_skipped_count += 1
     if not plan:
-        print("没有符合条件的目录。")
+        if total_skipped_count > 0:
+            print(f"没有符合条件的目录（另有 {total_skipped_count} 组共 {format_size(total_skipped_bytes)} 因条件限制被跳过）。")
+        else:
+            print("没有符合条件的目录。")
         return
-    print(f"共 {len(plan)} 组，文件大小约 {total_bytes / 1048576:.1f} MiB。")
+    print(f"共 {len(plan)} 组，文件大小约 {format_size(total_bytes)}。")
     if args.preview:
         return
-    print("请先结束相关项目正在运行的构建和 IDE 同步。移动后下次构建可能变慢。")
+    if agent_cache:
+        print("请完全退出对应的 Agent 工具及其后台进程。下次启动可能需要重新生成或下载缓存。")
+    else:
+        print("请先结束相关项目正在运行的构建和 IDE 同步。移动后下次构建可能变慢。")
     try:
         terminal = os.fdopen(3, encoding="utf-8") if args.confirm_stdin else open("/dev/tty", encoding="utf-8")
     except OSError:
@@ -171,14 +353,16 @@ def main():
         roots = [relative for candidate, relative in plan if candidate == name]
         if not roots:
             continue
-        ignored = ignored_files(project, roots)
+        ignored = None if agent_cache else ignored_files(project, roots)
         for relative in roots:
             source = project / relative
-            if tree_state(project, relative, ignored) != plan[(name, relative)]:
+            current_state, _, _, _ = tree_state(project, relative, ignored)
+            if current_state != plan[(name, relative)]:
                 print(f"扫描后有变化，跳过 {name}/{relative}")
                 continue
             if batch is None:
-                batch = Path(tempfile.mkdtemp(prefix="项目构建产物-", dir=trash))
+                prefix = f"{name}-缓存-" if args.cache else "项目构建产物-"
+                batch = Path(tempfile.mkdtemp(prefix=prefix, dir=trash))
                 print(f"废纸篓批次：{batch.name}。", flush=True)
             destination = batch / name / relative
             try:
