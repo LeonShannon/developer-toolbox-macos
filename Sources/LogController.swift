@@ -54,8 +54,6 @@ final class LogController: NSObject, NSSearchFieldDelegate {
     }
 
     private func setupUI() {
-        pageView.wantsLayer = true
-        pageView.layer?.backgroundColor = UI.workbenchBackground.cgColor
         pageView.edgeInsets = NSEdgeInsets(top: 16, left: UI.pageMargin, bottom: 16, right: UI.pageMargin)
 
         let title = UI.label(Page.logs.title, size: UI.titleSize, weight: .semibold)

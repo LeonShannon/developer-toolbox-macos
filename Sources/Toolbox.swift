@@ -442,8 +442,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
-        scroll.backgroundColor = UI.workbenchBackground
-        scroll.drawsBackground = page != .build
+        scroll.drawsBackground = false
 
         let document = FlippedView()
         scroll.documentView = document

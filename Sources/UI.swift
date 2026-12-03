@@ -409,7 +409,6 @@ enum UI {
     }
 
     static let workbenchAccent = NSColor(srgbRed: 49.0 / 255, green: 95.0 / 255, blue: 196.0 / 255, alpha: 1)
-    static let workbenchBackground = NSColor(srgbRed: 0.96, green: 0.97, blue: 0.97, alpha: 1)
     static func label(_ text: String, size: CGFloat = 13, weight: NSFont.Weight = .regular,
                       color: NSColor = .labelColor) -> NSTextField {
         let field = NSTextField(labelWithString: text)
