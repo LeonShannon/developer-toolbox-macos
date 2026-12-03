@@ -60,7 +60,7 @@ hap=$(toolbox_require "Harmony${profile}Hap")
 hap="$project/$hap"
 [ -f "$hap" ] || { echo "找不到已签名 HAP：$hap"; exit 1; }
 echo "打包完成：$hap"
-if [ "$choice" = 1 ]; then open -R "$hap"; fi
+if [[ "$choice" = 1 ]]; then open -R "$hap"; fi
 if [ "$choice" = 2 ]; then
   result=$("$hdc" -t "$device" install -r "$hap" 2>&1) || { echo "$result"; exit 1; }
   echo "$result"

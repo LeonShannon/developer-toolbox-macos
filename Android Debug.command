@@ -85,7 +85,7 @@ metadata="$project/$metadata"
 apk=$(python3 -c 'import json,os,sys; p=sys.argv[1]; d=json.load(open(p)); e=d["elements"]; assert len(e)==1, "APK 数量不是一个，请检查构建产物"; print(os.path.join(os.path.dirname(p),e[0]["outputFile"]))' "$metadata")
 [ -f "$apk" ] || { echo "找不到 APK：$apk"; exit 1; }
 echo "打包完成：$apk"
-if [ "$choice" = 1 ]; then open -R "$apk"; fi
+if [[ "$choice" = 1 ]]; then open -R "$apk"; fi
 if [ "$choice" = 2 ]; then
   "$adb" -s "$device" install -r "$apk"
   "$adb" -s "$device" shell monkey -p "$package" -c android.intent.category.LAUNCHER 1
