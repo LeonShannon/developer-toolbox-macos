@@ -4,14 +4,14 @@
 
 **Write code with Agents. Run on real devices with Developer Toolbox.**
 
-A lightweight macOS menu bar & desktop utility for Android and HarmonyOS developers. After editing code, pick a connected device to build, install, and launch your app—copy structured build errors straight back to your coding agent, or take screenshots and inspect live logs by package name—without keeping Android Studio or DevEco Studio open in the background.
+A lightweight native Swift/AppKit macOS menu bar & desktop utility (~40 MB idle RAM vs 4–8 GB for Android Studio / DevEco Studio). After editing code with Cursor, Claude Code, or Codex, pick a connected device to build, install, and launch your app—copy structured build errors straight back to your coding agent, or take screenshots and inspect live logs by package name.
 
 > [!NOTE]
 > The app itself is lightweight, while project builds still rely on your local toolchains and SDKs (Gradle / JDK / Android SDK or DevEco Studio / Hvigor).
 
-![Developer Toolbox Build & Run view showing the top Run-on-Device bar, Android and HarmonyOS build actions, and bottom Build Output panel](docs/images/build.png)
+![Developer Toolbox English UI demo cycling through Build & Run, Device Logs, and Cache Cleanup](docs/images/demo-en.gif)
 
-*Screenshot of the public release UI; devices shown at the top are demo entries.*
+*Animated preview of the public English UI; devices shown at the top are demo entries.*
 
 ---
 
@@ -19,8 +19,9 @@ A lightweight macOS menu bar & desktop utility for Android and HarmonyOS develop
 
 - **Build & Run on Real Devices**
   - Trigger **Android (APK)** and **HarmonyOS (HAP)** Debug / Release builds, or use the top **Run on Device** bar (with adaptive radio/dropdown device switching) to build, install, and launch in one click.
+  - **Zero-Config Project Detection & Multi-Project Switching**: Click **Add Project…** to pick any Android (`gradlew` / `applicationId`) or HarmonyOS (`build-profile.json5` / `bundleName` / `mainElement`) repository—no manual plist editing required—and switch between multiple projects inline.
   - Build packages standalone, reveal the generated APK/HAP in Finder right from the output bar, or open Debug / Release / Mapping / Channel output folders (with optional Android channel repackaging).
-  - Summon the window anytime from the macOS menu bar, toggle **Launch at Login** in Settings, switch pages with `⌘1`–`⌘7` or refresh devices with `⌘R`, and cleanly terminate running child tasks when quitting the app.
+  - Summon the window anytime from the macOS menu bar, toggle **Launch at Login**, switch **English / Chinese UI**, or hide optional HarmonyOS modules in Settings; use `⌘1`–`⌘7` and `⌘R` shortcuts, with automatic subprocess cleanup on quit.
 - **Build Output & Copy Errors for AI**
   - The bottom **Build Output / Execution Output** panel automatically fills remaining vertical space, supporting live streaming, task cancellation, full-output copy, and clear.
   - Automatically highlights error lines on failure, jumps to the first error, and offers one-click **Copy for AI** (bundling task metadata, exit code, error summary, and trailing output context).
@@ -43,11 +44,11 @@ A lightweight macOS menu bar & desktop utility for Android and HarmonyOS develop
 
 **Device Logs**
 
-![Developer Toolbox Device Logs view showing device selector, filter bar, bookmarks, compact view toggle, and log viewer](docs/images/logs.png)
+![Developer Toolbox Device Logs view showing device selector, filter bar, bookmarks, compact view toggle, and log viewer](docs/images/logs-en.png)
 
 **Cache Cleanup**
 
-![Developer Toolbox Cache Cleanup view showing Daily Cleanup Preview and individual cleanup actions for Codex, OpenCode, Android compile error logs, HarmonyOS project caches, and Gradle global build cache](docs/images/cache-cleanup.png)
+![Developer Toolbox Cache Cleanup view showing Daily Cleanup Preview and individual cleanup actions for Codex, OpenCode, Android compile error logs, HarmonyOS project caches, and Gradle global build cache](docs/images/cache-cleanup-en.png)
 
 </details>
 
@@ -65,7 +66,16 @@ A lightweight macOS menu bar & desktop utility for Android and HarmonyOS develop
 
 ## Quick Start
 
-### 1. Build from Source
+### Option 1: Download Prebuilt Release (Recommended, 30 Seconds)
+
+1. Download the latest `DeveloperToolbox-*-macOS-universal.dmg` (or `.zip`) from the repository **Releases** page.
+2. Drag the app into `/Applications` and launch it (all helper scripts are bundled inside `.app`).
+3. Click **Add Project…** in **Build & Run** and choose your Android or HarmonyOS repository to auto-detect package IDs and build tasks.
+
+> [!TIP]
+> To try **Screenshot** or **Device Logs** right away, no project setup is needed—just connect an authorized USB device and open the app.
+
+### Option 2: Build from Source
 
 ```sh
 git clone https://github.com/LeonShannon/developer-toolbox-macos.git
@@ -74,14 +84,7 @@ cd developer-toolbox-macos
 open 开发工具箱.app
 ```
 
-`build.sh` compiles `Sources/*.swift`, ad-hoc signs the app bundle, and runs a self-check.
-
-> [!IMPORTANT]
-> Keep `开发工具箱.app` in the same directory as the `.command` and `.sh` scripts in this repository.
-
-### 2. Try Device Tools Without Configuration
-
-To try **Device Screenshot** or **Device Logs** right away, connect an authorized device via USB and open the app. The helper scripts automatically look up common SDK locations as well as `adb` and `hdc` in `PATH`.
+`build.sh` bundles the helper scripts into the app, compiles `Sources/*.swift`, ad-hoc signs the app bundle, and runs a self-check. Run `./release.sh` to build a Universal Binary `.dmg` and `.zip`.
 
 ---
 
@@ -174,6 +177,7 @@ In macOS Keychain Access, create a password item in the login keychain. Set the 
 
 ## Changelog
 
+- **2026-12-03** · **Self-Contained Release Packaging, GUI Project Auto-Detection & Bilingual UI**: Bundled scripts into `.app` with `release.sh` and GitHub Actions Universal DMG/ZIP releases; added **Add Project…** auto-detection for Android & HarmonyOS with multi-project switching; added English/Chinese UI switching and optional HarmonyOS module toggle.
 - **2026-12-03** · **Upgraded Cache & Artifact Cleanup**: Added a dedicated **Cache Cleanup** page with **Daily Cleanup Preview** (Codex, OpenCode, Android compile error logs, HarmonyOS project caches, plus standalone Gradle global build cache), defaulted project retention to 21 days, and reduced scan memory usage.
 - **2026-12-03** · **Compact Device Logs & Skip Stale History**: Filtered out historical buffered logs on stream start using the device's current timestamp, and enabled **Compact View** by default.
 - **2026-12-03** · **Keychain-Backed Bugly Symbol Upload**: Migrated Bugly App Key storage to macOS login Keychain (`developer-toolbox-macos.bugly`) and exited cleanly when the version prompt is closed.

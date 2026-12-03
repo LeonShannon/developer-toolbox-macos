@@ -4,6 +4,7 @@
 
 ## 2026-12-03
 
+- **Self-Contained Release Packaging, GUI Project Auto-Detection & Bilingual UI**: Bundled `.command` helper scripts into `.app/Contents/Resources/Scripts/` and added `release.sh` plus GitHub Actions workflow for Universal Binary (`arm64` + `x86_64`) `.dmg` / `.zip` releases; added **Add Project…** auto-detection for Android (`gradlew` / `applicationId`) and HarmonyOS (`build-profile.json5` / `bundleName` / `mainElement`) with multi-project switching; added English/Chinese UI switching and optional HarmonyOS module toggle.
 - **Upgraded Cache & Artifact Cleanup**: Added a dedicated **Cache Cleanup** page with **Daily Cleanup Preview** covering Codex, OpenCode, Android compile error logs (`.kotlin/errors`), HarmonyOS project caches, and standalone preview/cleanup for the Gradle global build cache; defaulted project build and project cache retention to the last 21 days and reduced memory usage during overview scans.
 - **Compact Device Logs & Skip Stale History**: Filtered out historical buffered logs on stream start using the device's current timestamp, and enabled **Compact View** by default.
 - **Keychain-Backed Bugly Symbol Upload**: Migrated Bugly App Key storage to macOS login Keychain (`developer-toolbox-macos.bugly`) instead of plaintext config files, and exited cleanly when the version prompt is closed.

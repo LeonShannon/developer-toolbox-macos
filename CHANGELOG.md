@@ -4,6 +4,7 @@
 
 ## 2026-12-03
 
+- **支持独立安装包、图形化多项目自动探测与中英文界面**：将 `.command` 与配置加载脚本内嵌至 `.app/Contents/Resources/Scripts/`，新增 `release.sh` 与 GitHub Actions 自动构建 Universal Binary（`arm64` + `x86_64`）`.dmg` / `.zip` 发布包；在「打包与运行」新增「添加项目…」自动探测 Android（`gradlew` / `applicationId`）与鸿蒙（`build-profile.json5` / `bundleName` / `mainElement`）并支持多项目切换；新增中英文界面切换与鸿蒙模块按需显示。
 - **清理缓存与构建产物规则升级**：新增独立的「清理缓存」页面与「预览日常清理」总览，支持 Codex、OpenCode、Android 编译错误日志（`.kotlin/errors`）、鸿蒙项目缓存及单独预览的 Gradle 全局构建缓存；项目构建目录与项目缓存默认保留最近 21 天，同时优化缓存总览扫描的内存占用。
 - **设备日志默认简洁显示并跳过历史缓冲**：启动设备日志时按设备当前时间过滤历史缓冲记录，避免旧日志刷屏，并默认开启「简洁显示」。
 - **Bugly 符号上传改用钥匙串读取密钥**：从 macOS 登录钥匙串（`developer-toolbox-macos.bugly`）读取 App Key，避免凭据明文落盘；版本号输入窗口关闭时直接退出上传。
