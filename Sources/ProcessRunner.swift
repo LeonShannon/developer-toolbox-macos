@@ -20,8 +20,6 @@ final class ProcessRunner {
     }
     private let errorBanner = ErrorBanner()
     private let outputScroll: NSScrollView
-    private lazy var compactOutputHeight = outputScroll.heightAnchor.constraint(equalToConstant: 138)
-    private var buildLayout = false
     private let title = UI.label("执行输出", size: 13, weight: .semibold)
     private let outputView: NSTextView
     private let confirmationRow = UI.hstack([], spacing: 8)
@@ -110,8 +108,7 @@ final class ProcessRunner {
         errorBanner.onCopy = { [weak self] in self?.copyErrorsToPasteboard() }
         card.addFullWidth(errorBanner)
 
-        outputScroll.isHidden = true
-        compactOutputHeight.isActive = true
+        outputScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 96).isActive = true
         card.addFullWidth(outputScroll)
 
         confirmationField.placeholderString = "输入 CLEAN"
@@ -142,11 +139,8 @@ final class ProcessRunner {
         container.addFullWidth(card)
     }
 
-    func setBuildLayout(_ enabled: Bool) {
-        buildLayout = enabled
-        compactOutputHeight.isActive = !enabled
-        outputScroll.isHidden = !enabled && !hasRealOutput && !isRunning
-        title.stringValue = enabled ? "构建输出" : "执行输出"
+    func setOutputTitle(isBuild: Bool) {
+        title.stringValue = isBuild ? "构建输出" : "执行输出"
     }
 
     func run(_ url: URL, arguments: [String], name: String, workingDirectory: URL, needsConfirmation: Bool, packageExtension: String? = nil) {
@@ -174,7 +168,6 @@ final class ProcessRunner {
 
         resetErrorState()
         hasRealOutput = true
-        outputScroll.isHidden = false
         copyOutputButton.isEnabled = true
         clearButton.isEnabled = true
         lastTaskName = name
@@ -385,7 +378,6 @@ final class ProcessRunner {
         copyOutputButton.isEnabled = false
         resetErrorState()
         if activeProcess == nil {
-            outputScroll.isHidden = !buildLayout
             clearButton.isEnabled = false
             statusPill.set(.idle, "空闲")
         }

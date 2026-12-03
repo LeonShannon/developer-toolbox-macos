@@ -411,7 +411,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
 
     private func updateRunnerVisibility() {
         guard let page = currentPage else { return }
-        runner.setBuildLayout(page == .build)
+        runner.setOutputTitle(isBuild: page == .build)
         runner.isHidden = page == .logs || (!runner.isRunning && page == .settings)
     }
 
@@ -472,9 +472,6 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             platforms.addFullWidth(UI.separator())
             platforms.addFullWidth(makeBuildRow(.harmony))
             stack.addFullWidth(platforms)
-            let compactHeight = scroll.heightAnchor.constraint(equalTo: document.heightAnchor)
-            compactHeight.priority = .defaultHigh
-            compactHeight.isActive = true
         case .screenshot:
             stack.addFullWidth(makeScreenshotCard())
         case .cleanup:
@@ -501,6 +498,9 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         case .logs:
             break
         }
+        let compactHeight = scroll.heightAnchor.constraint(equalTo: document.heightAnchor)
+        compactHeight.priority = .defaultHigh
+        compactHeight.isActive = true
         return scroll
     }
 
@@ -920,6 +920,12 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         for page in Page.allCases {
             selectPage(page)
             window?.contentView?.layoutSubtreeIfNeeded()
+            if !runner.isHidden, let scroll = tabs.selectedTabViewItem?.view as? NSScrollView,
+               let document = scroll.documentView,
+               scroll.contentSize.height > document.frame.height + 1 {
+                print("页面剩余高度未分给执行输出", page, scroll.contentSize.height, document.frame.height)
+                exit(1)
+            }
             guard tabs.selectedTabViewItem?.identifier as? Int == page.rawValue,
                   tabs.selectedTabViewItem?.view?.frame.width ?? 0 > 600,
                   runDevicePicker.window === window, runButton?.window === window,
