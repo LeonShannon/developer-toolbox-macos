@@ -201,7 +201,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         let panel = ToolboxWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                              backing: .buffered, defer: false)
-        panel.title = "开发工具箱"
+        panel.title = L("开发工具箱", "Developer Toolbox")
         panel.appearance = NSAppearance(named: .aqua)
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
@@ -244,7 +244,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
 
         let brand = UI.hstack([
             IconBadge(symbol: "wrench.and.screwdriver.fill", tint: UI.workbenchAccent, size: 26, solid: true),
-            UI.label("开发工具箱", size: 14, weight: .semibold),
+            UI.label(L("开发工具箱", "Developer Toolbox"), size: 14, weight: .semibold),
         ], spacing: 8)
         brand.translatesAutoresizingMaskIntoConstraints = false
 
@@ -316,23 +316,23 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         runBuildPicker.setAccessibilityLabel("运行包型")
         runBuildPicker.setAccessibilityIdentifier("run-build-configuration")
 
-        let refresh = ActionButton("刷新设备", symbol: "arrow.clockwise", style: .icon) { [weak self] in
+        let refresh = ActionButton(L("刷新设备", "Refresh devices"), symbol: "arrow.clockwise", style: .icon) { [weak self] in
             self?.refreshDevices()
         }
         refresh.setAccessibilityIdentifier("run-refresh-devices")
         refreshButton = refresh
 
-        let run = ActionButton("安装并启动", symbol: "play.fill", style: .prominent) { [weak self] in
+        let run = ActionButton(L("安装并启动", "Install & Launch"), symbol: "play.fill", style: .prominent) { [weak self] in
             guard let self, let command = self.runCommand else { return }
             self.run(command.tool, command.arguments)
         }
         run.setAccessibilityIdentifier("run-on-device")
-        run.toolTip = "打包、安装并启动到所选设备"
+        run.toolTip = L("打包、安装并启动到所选设备", "Build, install, and launch on the selected device")
         runButton = run
         updateRunButton()
 
         let heading = UI.vstack([
-            UI.label("运行到设备", size: 13, weight: .semibold),
+            UI.label(L("运行到设备", "Run on Device"), size: 13, weight: .semibold),
             runStatus,
         ], spacing: 2)
         let bar = UI.hstack([
@@ -376,7 +376,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         switch sidebarRows[row] {
         case .section(let title):
             let cell = NSTableCellView()
-            let label = UI.label(title, size: 11, weight: .semibold, color: .secondaryLabelColor)
+            let label = UI.label(Page.localizedSection(title), size: 11, weight: .semibold, color: .secondaryLabelColor)
             cell.addSubview(label)
             label.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
@@ -390,8 +390,8 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             icon.symbolConfiguration = .init(pointSize: 13, weight: .medium)
             icon.setAccessibilityElement(false)
             icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
-            let label = UI.label(page.title, size: 13, weight: .medium)
-            cell.setAccessibilityLabel(page.title)
+            let label = UI.label(page.localizedTitle, size: 13, weight: .medium)
+            cell.setAccessibilityLabel(page.localizedTitle)
             let rowView = UI.hstack([icon, label], spacing: 8)
             cell.addSubview(rowView)
             rowView.translatesAutoresizingMaskIntoConstraints = false
@@ -459,18 +459,23 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             stack.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -16),
         ])
 
-        let header = UI.vstack([
-            UI.label(page.title, size: UI.titleSize, weight: .semibold),
-            UI.note(page.subtitle),
+        let titleBlock = UI.vstack([
+            UI.label(page.localizedTitle, size: UI.titleSize, weight: .semibold),
+            UI.note(page.localizedSubtitle),
         ], spacing: 4)
+        let header: NSView = page == .build
+            ? UI.hstack([titleBlock, UI.spacer(), ActionButton(L("添加项目…", "Add Project…"), symbol: "folder.badge.plus") { [weak self] in self?.pickAndAddProject() }], spacing: 12)
+            : titleBlock
         stack.addFullWidth(header)
 
         switch page {
         case .build:
             let platforms = Card(spacing: 8, insets: NSEdgeInsets(top: 10, left: UI.cardInset, bottom: 10, right: UI.cardInset))
             platforms.addFullWidth(makeBuildRow(.android))
-            platforms.addFullWidth(UI.separator())
-            platforms.addFullWidth(makeBuildRow(.harmony))
+            if ModuleVisibility.showHarmony {
+                platforms.addFullWidth(UI.separator())
+                platforms.addFullWidth(makeBuildRow(.harmony))
+            }
             stack.addFullWidth(platforms)
         case .screenshot:
             stack.addFullWidth(makeScreenshotCard())
@@ -480,11 +485,18 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         case .cacheCleanup:
             stack.addFullWidth(makeAllCachePreviewCard())
             let sources = Card(spacing: 9)
-            for (scope, title) in [("codex", "Codex"), ("opencode", "OpenCode"),
-                                   ("android", "Android 编译错误日志"), ("harmony", "鸿蒙项目"), ("gradle", "Gradle 全局构建缓存（磁盘紧张时）")] {
+            let items: [(String, String)] = [
+                ("codex", "Codex"),
+                ("opencode", "OpenCode"),
+                ("android", L("Android 编译错误日志", "Android Compile Error Logs")),
+                ("harmony", L("鸿蒙项目", "HarmonyOS Project Caches")),
+                ("gradle", L("Gradle 全局构建缓存（磁盘紧张时）", "Gradle Global Build Cache (Low Disk)")),
+            ]
+            for (scope, title) in items {
+                if scope == "harmony", !ModuleVisibility.showHarmony { continue }
                 if !sources.arrangedSubviews.isEmpty { sources.addFullWidth(UI.separator()) }
                 let gradle = scope == "gradle"
-                let buttons = cleanupActions(tool: gradle ? .gradleCleanup : .cleanup, name: "清理" + title) {
+                let buttons = cleanupActions(tool: gradle ? .gradleCleanup : .cleanup, name: L("清理" + title, "Clean " + title)) {
                     gradle ? [] : ["--cache", scope]
                 }
                 sources.addFullWidth(UI.hstack([UI.label(title, size: 13, weight: .medium), UI.spacer(), buttons]))
@@ -494,6 +506,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             stack.addFullWidth(makeUploadCard())
         case .settings:
             stack.addFullWidth(makeSettingsLoginCard())
+            stack.addFullWidth(makeSettingsPreferencesCard())
             stack.addFullWidth(makeSettingsInfoCard())
         case .logs:
             break
@@ -507,11 +520,29 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     private func makeBuildRow(_ tool: Tool) -> NSStackView {
         let identity = UI.vstack([UI.label(tool.title, size: 14, weight: .semibold)], spacing: 2)
         let row = UI.hstack([IconBadge(symbol: tool.symbol, tint: UI.workbenchAccent, size: 28), identity, UI.spacer()], spacing: 8)
-        let debug = ActionButton("打包 Debug", symbol: "hammer") { [weak self] in self?.run(tool, ["1"]) }
-        let release = ActionButton("打包 Release", symbol: "shippingbox") { [weak self] in
+        let debug = ActionButton(L("打包 Debug", "Build Debug"), symbol: "hammer") { [weak self] in self?.run(tool, ["1"]) }
+        let release = ActionButton(L("打包 Release", "Build Release"), symbol: "shippingbox") { [weak self] in
             self?.run(tool, ["--release", "1"])
         }
-        if let project = tool.project {
+        let platform: ProjectProfile.Platform = tool == .android ? .android : .harmony
+        let profiles = ProjectStore.profiles(for: platform)
+        if profiles.count > 1 {
+            let switcher = NSPopUpButton(frame: .zero, pullsDown: false)
+            switcher.controlSize = .small
+            switcher.bezelColor = UI.workbenchAccent
+            switcher.target = self
+            switcher.action = #selector(switchProject(_:))
+            for profile in profiles {
+                let item = NSMenuItem(title: "\(profile.name) — \(profile.path)", action: nil, keyEquivalent: "")
+                item.representedObject = profile
+                switcher.menu?.addItem(item)
+            }
+            if let selected = ProjectStore.selectedProfile(for: platform),
+               let idx = profiles.firstIndex(where: { $0.path == selected.path }) {
+                switcher.selectItem(at: idx)
+            }
+            identity.addArrangedSubview(switcher)
+        } else if let project = tool.project {
             let pathLabel = UI.label(project, size: 11, color: .secondaryLabelColor)
             pathLabel.lineBreakMode = .byTruncatingMiddle
             pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -541,7 +572,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             let outputMenu = NSPopUpButton(frame: .zero, pullsDown: true)
             outputMenu.bezelColor = UI.workbenchAccent
             outputMenu.setAccessibilityLabel("\(tool.title) 打包产物")
-            outputMenu.addItem(withTitle: "打开产物目录")
+            outputMenu.addItem(withTitle: L("打开产物目录", "Outputs"))
             for (title, key, isFile) in folders {
                 guard let path = ToolboxConfig.value(key) else { continue }
                 let url = root.appendingPathComponent(path)
@@ -611,10 +642,10 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     private func makeBuildHistoryCard() -> Card {
         let card = Card()
         let heading = UI.cardHeader(
-            symbol: "archivebox", title: "历史构建产物",
-            detail: "查看已配置项目的安装包、符号表和验收批次"
+            symbol: "archivebox", title: L("历史构建产物", "Build History"),
+            detail: L("查看已配置项目的安装包、符号表和验收批次", "Inspect disk usage of APKs, bundles, and mapping directories")
         )
-        let preview = ActionButton("盘点历史构建", symbol: "eye") { [weak self] in
+        let preview = ActionButton(L("盘点历史构建", "Scan History"), symbol: "eye") { [weak self] in
             self?.run(.cleanup, ["--history"])
         }
         card.addFullWidth(UI.hstack([heading, UI.spacer(), preview], spacing: 10))
@@ -624,26 +655,26 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     private func makeAllCachePreviewCard() -> Card {
         let card = Card()
         let heading = UI.cardHeader(
-            symbol: "magnifyingglass.circle.fill", title: "日常清理预览",
-            detail: "项目缓存按整组最近修改时间筛选，默认保留最近 21 天。Gradle 全局缓存单独预览。"
+            symbol: "magnifyingglass.circle.fill", title: L("日常清理预览", "Daily Cleanup Preview"),
+            detail: L("项目缓存按整组最近修改时间筛选，默认保留最近 21 天。Gradle 全局缓存单独预览。", "Project caches retain the last 21 days by default. Gradle global cache is previewed separately.")
         )
-        let previewAll = ActionButton("预览日常清理", symbol: "eye", style: .prominent) { [weak self] in
-            self?.run(.cleanup, ["--preview", "--cache", "all"], name: "预览日常清理")
+        let previewAll = ActionButton(L("预览日常清理", "Preview Daily Cleanup"), symbol: "eye", style: .prominent) { [weak self] in
+            self?.run(.cleanup, ["--preview", "--cache", "all"], name: L("预览日常清理", "Daily Cleanup Preview"))
         }
         card.addFullWidth(UI.hstack([heading, UI.spacer(), previewAll], spacing: 10))
-        card.addFullWidth(UI.note("点击下方任意「开始清理」后，需在输出框核对目录并输入 CLEAN 才会移至废纸篓。"))
+        card.addFullWidth(UI.note(L("点击下方任意「开始清理」后，需在输出框核对目录并输入 CLEAN 才会移至废纸篓。", "After clicking Clean below, review listed paths and type CLEAN to move items to Trash.")))
         return card
     }
 
     private func makeCleanupCard() -> Card {
         let card = Card()
-        let picker = NSSegmentedControl(labels: ["全部", "超过 7 天", "超过 21 天"], trackingMode: .selectOne,
+        let picker = NSSegmentedControl(labels: [L("全部", "All"), L("超过 7 天", "> 7 Days"), L("超过 21 天", "> 21 Days")], trackingMode: .selectOne,
                                         target: nil, action: nil)
         picker.selectedSegment = 2
         picker.segmentStyle = .rounded
         picker.selectedSegmentBezelColor = UI.workbenchAccent
         picker.setAccessibilityLabel("清理时间范围")
-        card.addFullWidth(UI.cardHeader(symbol: "trash", title: "项目构建目录", detail: "按时间范围预览可清理的构建目录。"))
+        card.addFullWidth(UI.cardHeader(symbol: "trash", title: L("项目构建目录", "Project Build Directories"), detail: L("按时间范围预览可清理的构建目录。", "Preview reclaimable build directories filtered by age.")))
         let actions = cleanupActions(tool: .cleanup, name: nil) {
             ["--days", String([0, 7, 21][max(0, min(picker.selectedSegment, 2))])]
         }
@@ -653,10 +684,10 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     }
 
     private func cleanupActions(tool: Tool, name: String?, arguments: @escaping () -> [String]) -> NSStackView {
-        let preview = ActionButton("仅预览", symbol: "eye") { [weak self] in
+        let preview = ActionButton(L("仅预览", "Preview"), symbol: "eye") { [weak self] in
             self?.run(tool, ["--preview"] + arguments(), name: name)
         }
-        let clean = ActionButton("开始清理", symbol: "trash", style: .destructive) { [weak self] in
+        let clean = ActionButton(L("开始清理", "Clean"), symbol: "trash", style: .destructive) { [weak self] in
             self?.run(tool, ["--confirm-stdin"] + arguments(), name: name)
         }
         return UI.hstack([preview, clean], spacing: 10)
@@ -766,16 +797,95 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         runButton?.isEnabled = canRun
         runButton?.bezelColor = canRun ? UI.workbenchAccent : nil
         if isRefreshingDevices {
-            runStatus.stringValue = "正在读取设备…"
+            runStatus.stringValue = L("正在读取设备…", "Scanning devices…")
         } else if runner.isRunning {
-            runStatus.stringValue = "任务执行中"
+            runStatus.stringValue = L("任务执行中", "Running…")
         } else {
-            runStatus.stringValue = "打包 · 安装 · 启动"
+            runStatus.stringValue = L("打包 · 安装 · 启动", "Build · Install · Launch")
         }
     }
 
     private func scriptURL(_ tool: Tool) -> URL {
-        scriptsDirectory.appendingPathComponent(tool.scriptName).appendingPathExtension("command")
+        let external = scriptsDirectory.appendingPathComponent(tool.scriptName).appendingPathExtension("command")
+        if FileManager.default.isExecutableFile(atPath: external.path) { return external }
+        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("Scripts")
+            .appendingPathComponent(tool.scriptName).appendingPathExtension("command"),
+           FileManager.default.isExecutableFile(atPath: bundled.path) {
+            return bundled
+        }
+        return external
+    }
+
+    private func pickAndAddProject() {
+        guard let window else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.prompt = L("添加项目", "Add Project")
+        panel.message = L("选择包含 gradlew（Android）或 build-profile.json5（鸿蒙）的项目根目录", "Choose a project root containing gradlew (Android) or build-profile.json5 (HarmonyOS)")
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .OK, let url = panel.url else { return }
+            guard let detected = ProjectDetector.detect(at: url) else {
+                self.showAlert(L("未识别到受支持的项目", "Unsupported Project Directory"),
+                               L("所选目录未找到 gradlew 或鸿蒙 build-profile.json5 / AppScope/app.json5。", "Could not find gradlew or HarmonyOS build-profile.json5 / AppScope/app.json5."))
+                return
+            }
+            do {
+                try ProjectStore.upsertAndSelect(detected)
+                if detected.platform == .harmony { ModuleVisibility.showHarmony = true }
+                self.rebuildPage(.build)
+                self.showAlert(L("已添加并切换项目", "Project Added"),
+                               "\(detected.name) (\(detected.packageName.isEmpty ? detected.path : detected.packageName))")
+            } catch {
+                self.showAlert(L("保存项目配置失败", "Failed to Save Project"), error.localizedDescription)
+            }
+        }
+    }
+
+    @objc private func switchProject(_ sender: NSPopUpButton) {
+        guard let profile = sender.selectedItem?.representedObject as? ProjectProfile else { return }
+        do {
+            try ProjectStore.select(path: profile.path, platform: profile.platform)
+            rebuildPage(.build)
+        } catch {
+            showAlert(L("切换项目失败", "Failed to Switch Project"), error.localizedDescription)
+        }
+    }
+
+    private func rebuildPage(_ page: Page) {
+        guard let item = tabs.tabViewItems.first(where: { ($0.identifier as? Int) == page.rawValue }) else { return }
+        item.view = makePageView(page)
+    }
+
+    private func makeSettingsPreferencesCard() -> Card {
+        let card = Card()
+        card.addFullWidth(UI.cardHeader(symbol: "globe",
+                                        title: L("语言与模块", "Language & Modules"),
+                                        detail: L("切换界面语言（重启后生效）或按需显示平台模块。", "Switch interface language (relaunch to apply) or toggle optional platform modules.")))
+        let langPicker = NSSegmentedControl(labels: [L("跟随系统", "System"), "简体中文", "English"],
+                                            trackingMode: .selectOne, target: self, action: #selector(languageChanged(_:)))
+        langPicker.segmentStyle = .rounded
+        langPicker.selectedSegmentBezelColor = UI.workbenchAccent
+        langPicker.selectedSegment = AppLanguage.allCases.firstIndex(of: AppLanguage.preference) ?? 0
+        card.addFullWidth(UI.hstack([UI.note(L("界面语言", "Language")), UI.spacer(), langPicker], spacing: 10))
+        let harmonyToggle = NSButton(checkboxWithTitle: L("显示鸿蒙构建与缓存模块", "Show HarmonyOS build & cache tools"),
+                                     target: self, action: #selector(toggleHarmonyModule(_:)))
+        harmonyToggle.state = ModuleVisibility.showHarmony ? .on : .off
+        harmonyToggle.bezelColor = UI.workbenchAccent
+        card.addFullWidth(harmonyToggle)
+        return card
+    }
+
+    @objc private func languageChanged(_ sender: NSSegmentedControl) {
+        let index = sender.selectedSegment
+        guard AppLanguage.allCases.indices.contains(index) else { return }
+        AppLanguage.preference = AppLanguage.allCases[index]
+    }
+
+    @objc private func toggleHarmonyModule(_ sender: NSButton) {
+        ModuleVisibility.showHarmony = (sender.state == .on)
+        rebuildPage(.build)
+        rebuildPage(.cacheCleanup)
     }
 
     private func run(_ tool: Tool, _ arguments: [String], name: String? = nil) {
@@ -1203,7 +1313,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         }
         setDevices([
             Device(platform: .android, serial: "emulator-5554", label: "Android Pixel 8 (emulator-5554)"),
-            Device(platform: .harmony, serial: "demo-harmony", label: "鸿蒙演示设备"),
+            Device(platform: .harmony, serial: "demo-harmony", label: L("鸿蒙演示设备", "HarmonyOS Demo")),
         ])
         // 缓存视图无法还原窗口合成器绘制的玻璃。只采集本进程的工具箱窗口。
         if #available(macOS 14.4, *), let window {

@@ -5,12 +5,12 @@ final class ProcessRunner {
     let container = UI.vstack([], spacing: 0)
     private let card = Card(spacing: 10, insets: NSEdgeInsets(top: 12, left: 16, bottom: 12, right: 16))
     private let statusPill = StatusPill()
-    private let stopButton = ActionButton("停止", symbol: "stop.fill", style: .destructive)
-    private let copyErrorsButton = ActionButton("复制报错", symbol: "ladybug.fill", style: .destructive)
-    private let copyOutputButton = ActionButton("复制输出", symbol: "doc.on.doc", style: .icon)
-    private let clearButton = ActionButton("清空输出", symbol: "eraser", style: .icon)
-    private let latestButton = ActionButton("回到最新", symbol: "arrow.down")
-    private let revealButton = ActionButton("在 Finder 中显示安装包", symbol: "magnifyingglass")
+    private let stopButton = ActionButton(L("停止", "Stop"), symbol: "stop.fill", style: .destructive)
+    private let copyErrorsButton = ActionButton(L("复制报错", "Copy Errors"), symbol: "ladybug.fill", style: .destructive)
+    private let copyOutputButton = ActionButton(L("复制输出", "Copy Output"), symbol: "doc.on.doc", style: .icon)
+    private let clearButton = ActionButton(L("清空输出", "Clear Output"), symbol: "eraser", style: .icon)
+    private let latestButton = ActionButton(L("回到最新", "Latest"), symbol: "arrow.down")
+    private let revealButton = ActionButton(L("在 Finder 中显示安装包", "Reveal Package in Finder"), symbol: "magnifyingglass")
     private var packageExtension: String?
     private var packageURL: URL?
     private var firstMatchedRange: NSRange?
@@ -20,7 +20,7 @@ final class ProcessRunner {
     }
     private let errorBanner = ErrorBanner()
     private let outputScroll: NSScrollView
-    private let title = UI.label("执行输出", size: 13, weight: .semibold)
+    private let title = UI.label(L("执行输出", "Output"), size: 13, weight: .semibold)
     private let outputView: NSTextView
     private let confirmationRow = UI.hstack([], spacing: 8)
     private let confirmationField = NSTextField()
@@ -74,7 +74,7 @@ final class ProcessRunner {
         stopButton.isHidden = true
         stopButton.handler = { [weak self] in self?.terminate() }
         copyErrorsButton.isHidden = true
-        copyErrorsButton.toolTip = "复制报错信息（含上下文，可直接粘贴给 AI 修复）"
+        copyErrorsButton.toolTip = L("复制报错信息（含上下文，可直接粘贴给 AI 修复）", "Copy structured error report with context for AI coding agents")
         copyErrorsButton.handler = { [weak self] in self?.copyErrorsToPasteboard() }
         copyOutputButton.isEnabled = false
         copyOutputButton.handler = { [weak self] in self?.copyAllOutputToPasteboard() }
@@ -111,25 +111,25 @@ final class ProcessRunner {
         outputScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 96).isActive = true
         card.addFullWidth(outputScroll)
 
-        confirmationField.placeholderString = "输入 CLEAN"
-        confirmationField.setAccessibilityLabel("清理确认")
+        confirmationField.placeholderString = L("输入 CLEAN", "Type CLEAN")
+        confirmationField.setAccessibilityLabel(L("清理确认", "Cleanup confirmation"))
         confirmationField.widthAnchor.constraint(equalToConstant: 140).isActive = true
 
         let warningIcon = NSImageView(image: NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil) ?? NSImage())
         warningIcon.contentTintColor = .systemOrange
-        let confirmButton = ActionButton("确认清理", style: .destructive) { [weak self] in
+        let confirmButton = ActionButton(L("确认清理", "Move to Trash"), style: .destructive) { [weak self] in
             guard let self else { return }
             guard self.confirmationField.stringValue == "CLEAN" else {
-                self.onAlert?("请输入 CLEAN", "核对输出中的清理目录后再确认。")
+                self.onAlert?(L("请输入 CLEAN", "Type CLEAN"), L("核对输出中的清理目录后再确认。", "Review the listed directories above before confirming."))
                 return
             }
             self.finishConfirmation("CLEAN")
         }
-        let cancelButton = ActionButton("取消") { [weak self] in
+        let cancelButton = ActionButton(L("取消", "Cancel")) { [weak self] in
             self?.finishConfirmation("")
         }
         confirmationRow.addArrangedSubview(warningIcon)
-        confirmationRow.addArrangedSubview(UI.label("确认将以上目录移至废纸篓：", size: 12, weight: .medium))
+        confirmationRow.addArrangedSubview(UI.label(L("确认将以上目录移至废纸篓：", "Confirm moving listed folders to Trash:"), size: 12, weight: .medium))
         confirmationRow.addArrangedSubview(confirmationField)
         confirmationRow.addArrangedSubview(confirmButton)
         confirmationRow.addArrangedSubview(cancelButton)
@@ -140,7 +140,7 @@ final class ProcessRunner {
     }
 
     func setOutputTitle(isBuild: Bool) {
-        title.stringValue = isBuild ? "构建输出" : "执行输出"
+        title.stringValue = isBuild ? L("构建输出", "Build Output") : L("执行输出", "Output")
     }
 
     func run(_ url: URL, arguments: [String], name: String, workingDirectory: URL, needsConfirmation: Bool, packageExtension: String? = nil) {
@@ -157,6 +157,8 @@ final class ProcessRunner {
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         environment["PYTHONUNBUFFERED"] = "1"
+        environment["TOOLBOX_CONFIG_PATH"] = ToolboxConfig.activeConfigURL.path
+        environment["TOOLBOX_BUGLY_CONFIG_PATH"] = ToolboxConfig.buglyConfigURL.path
         self.packageExtension = packageExtension
         process.environment = environment
         process.executableURL = url
@@ -379,7 +381,7 @@ final class ProcessRunner {
         resetErrorState()
         if activeProcess == nil {
             clearButton.isEnabled = false
-            statusPill.set(.idle, "空闲")
+            statusPill.set(.idle, L("空闲", "Idle"))
         }
     }
 
@@ -497,9 +499,9 @@ final class ProcessRunner {
 
 /// 检测到报错时在输出面板顶部展示的醒目提示条。
 private final class ErrorBanner: NSView {
-    let locate = ActionButton("定位首条报错", symbol: "scope")
+    let locate = ActionButton(L("定位首条报错", "Jump to Error"), symbol: "scope")
     private let label = UI.label("", size: 12, weight: .semibold, color: .systemRed)
-    private let copyButton = ActionButton("复制给 AI", symbol: "doc.on.doc", style: .destructive)
+    private let copyButton = ActionButton(L("复制给 AI", "Copy for AI"), symbol: "doc.on.doc", style: .destructive)
     private var flashGeneration = 0
     var onCopy: (() -> Void)?
     override var wantsUpdateLayer: Bool { true }

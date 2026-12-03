@@ -6,15 +6,15 @@ final class LogController: NSObject, NSSearchFieldDelegate {
     private let pageView = UI.vstack([], spacing: 12)
     private let devicePicker = DevicePicker(allowsEmptySelection: true, maxWidth: 380)
     private let queryField = NSSearchField()
-    private let favoriteButton = ActionButton("收藏当前筛选", symbol: "star", style: .icon)
+    private let favoriteButton = ActionButton(L("收藏当前筛选", "Bookmark filter"), symbol: "star", style: .icon)
     private let favoritesPicker = NSPopUpButton()
     private let statusPill = StatusPill()
     private let packageStatus = UI.note("")
-    private let compactToggle = NSButton(checkboxWithTitle: "简洁显示", target: nil, action: nil)
-    private let followToggle = NSButton(checkboxWithTitle: "自动滚动", target: nil, action: nil)
-    private let clearButton = ActionButton("清空", symbol: "trash")
-    private let findButton = ActionButton("查找", symbol: "magnifyingglass")
-    private let stopButton = ActionButton("停止", symbol: "stop.fill", style: .destructive)
+    private let compactToggle = NSButton(checkboxWithTitle: L("简洁显示", "Compact"), target: nil, action: nil)
+    private let followToggle = NSButton(checkboxWithTitle: L("自动滚动", "Auto-scroll"), target: nil, action: nil)
+    private let clearButton = ActionButton(L("清空", "Clear"), symbol: "trash")
+    private let findButton = ActionButton(L("查找", "Find"), symbol: "magnifyingglass")
+    private let stopButton = ActionButton(L("停止", "Stop"), symbol: "stop.fill", style: .destructive)
     private let logScroll: NSScrollView
     let textView: NSTextView
 
@@ -56,8 +56,8 @@ final class LogController: NSObject, NSSearchFieldDelegate {
     private func setupUI() {
         pageView.edgeInsets = NSEdgeInsets(top: 16, left: UI.pageMargin, bottom: 16, right: UI.pageMargin)
 
-        let title = UI.label(Page.logs.title, size: UI.titleSize, weight: .semibold)
-        let refresh = ActionButton("刷新设备", symbol: "arrow.clockwise", style: .icon) { [weak self] in
+        let title = UI.label(Page.logs.localizedTitle, size: UI.titleSize, weight: .semibold)
+        let refresh = ActionButton(L("刷新设备", "Refresh devices"), symbol: "arrow.clockwise", style: .icon) { [weak self] in
             self?.onRefreshDevices?()
         }
         devicePicker.onChange = { [weak self] device in
@@ -75,7 +75,7 @@ final class LogController: NSObject, NSSearchFieldDelegate {
         topRow.setContentHuggingPriority(.required, for: .vertical)
         pageView.addFullWidth(topRow)
 
-        queryField.placeholderString = "package:mine tag:ExampleTag level:warn 关键词"
+        queryField.placeholderString = L("package:mine tag:ExampleTag level:warn 关键词", "package:mine tag:ExampleTag level:warn keyword")
         queryField.toolTip = "package:mine 代表配置中的应用包名。可组合 package:、tag:、level:、message: 和关键词，带空格的词组用双引号。"
         queryField.setAccessibilityLabel("日志筛选")
         queryField.setAccessibilityIdentifier("logs-filter")
@@ -141,7 +141,7 @@ final class LogController: NSObject, NSSearchFieldDelegate {
         pageView.addFullWidth(controlsRow)
         pageView.addFullWidth(logFrame)
 
-        textView.string = "选择本页右上角的设备后，日志会显示在这里。"
+        textView.string = L("选择本页右上角的设备后，日志会显示在这里。", "Select a device in the top-right corner to start streaming live logs.")
         textView.textColor = .secondaryLabelColor
     }
 
@@ -158,7 +158,7 @@ final class LogController: NSObject, NSSearchFieldDelegate {
 
     func refreshFavorites() {
         favoritesPicker.removeAllItems()
-        favoritesPicker.addItem(withTitle: "筛选收藏")
+        favoritesPicker.addItem(withTitle: L("筛选收藏", "Bookmarks"))
         for query in favorites {
             let item = NSMenuItem(title: query, action: nil, keyEquivalent: "")
             item.representedObject = query
@@ -453,7 +453,7 @@ final class LogController: NSObject, NSSearchFieldDelegate {
         inbox = nil
         currentDevice = nil
         stopButton.isEnabled = false
-        statusPill.set(.idle, "空闲")
+        statusPill.set(.idle, L("空闲", "Idle"))
     }
 
     func clearLogs() {

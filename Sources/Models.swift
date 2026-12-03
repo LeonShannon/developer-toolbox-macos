@@ -11,18 +11,319 @@ enum Paths {
 }
 
 enum ToolboxConfig {
-    private static let directory = Bundle.main.bundleURL.deletingLastPathComponent()
+    private static let bundleParent = Bundle.main.bundleURL.deletingLastPathComponent()
+
+    static var supportDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? Paths.home.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return base.appendingPathComponent("DeveloperToolbox", isDirectory: true)
+    }
+
+    static var repoPlistURL: URL {
+        bundleParent.appendingPathComponent("toolbox.local.plist")
+    }
+
+    static var supportPlistURL: URL {
+        supportDirectory.appendingPathComponent("toolbox.local.plist")
+    }
+
+    /// 优先沿用仓库同级配置，否则回退到 Application Support（支持拖入 /Applications 独立运行）。
+    static var activeConfigURL: URL {
+        if FileManager.default.fileExists(atPath: repoPlistURL.path) {
+            return repoPlistURL
+        }
+        return supportPlistURL
+    }
+
+    static var buglyConfigURL: URL {
+        let repo = bundleParent.appendingPathComponent("bugly.local.sh")
+        if FileManager.default.fileExists(atPath: repo.path) { return repo }
+        return supportDirectory.appendingPathComponent("bugly.local.sh")
+    }
+
+    static func loadDictionary() -> [String: Any] {
+        guard let data = try? Data(contentsOf: activeConfigURL),
+              let values = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any] else {
+            return [:]
+        }
+        return values
+    }
+
+    static func saveDictionary(_ values: [String: Any]) throws {
+        let target = activeConfigURL
+        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let data = try PropertyListSerialization.data(fromPropertyList: values, format: .xml, options: 0)
+        try data.write(to: target, options: .atomic)
+    }
 
     static func value(_ key: String) -> String? {
-        let url = directory.appendingPathComponent("toolbox.local.plist")
-        guard let data = try? Data(contentsOf: url),
-              let values = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
-              let value = values[key] as? String, !value.isEmpty else { return nil }
+        guard let value = loadDictionary()[key] as? String, !value.isEmpty else { return nil }
         return value
     }
 
     static func package(android: Bool) -> String? {
         value(android ? "AndroidPackage" : "HarmonyPackage")
+    }
+}
+
+// MARK: - 多项目管理与自动探测
+
+struct ProjectProfile: Codable, Equatable {
+    enum Platform: String, Codable {
+        case android
+        case harmony
+    }
+
+    let platform: Platform
+    var name: String
+    var path: String
+    var packageName: String
+    // Android
+    var debugTask: String?
+    var releaseTask: String?
+    var debugMetadata: String?
+    var releaseMetadata: String?
+    var mappingDirectory: String?
+    // HarmonyOS
+    var ability: String?
+    var moduleName: String?
+    var debugProduct: String?
+    var releaseProduct: String?
+    var debugHap: String?
+    var releaseHap: String?
+}
+
+enum ProjectStore {
+    private struct Storage: Codable {
+        var android: [ProjectProfile] = []
+        var harmony: [ProjectProfile] = []
+        var selectedAndroidPath: String?
+        var selectedHarmonyPath: String?
+    }
+
+    private static var storeURL: URL {
+        ToolboxConfig.supportDirectory.appendingPathComponent("projects.json")
+    }
+
+    private static func loadStorage() -> Storage {
+        var storage = (try? Data(contentsOf: storeURL))
+            .flatMap { try? JSONDecoder().decode(Storage.self, from: $0) } ?? Storage()
+
+        // 自动导入已有 toolbox.local.plist 中的配置，保证老用户无缝迁移。
+        let plist = ToolboxConfig.loadDictionary()
+        if let path = plist["AndroidProject"] as? String, !path.isEmpty,
+           !storage.android.contains(where: { $0.path == path }) {
+            let name = URL(fileURLWithPath: (path as NSString).expandingTildeInPath).lastPathComponent
+            storage.android.insert(ProjectProfile(
+                platform: .android,
+                name: name,
+                path: path,
+                packageName: (plist["AndroidPackage"] as? String) ?? "",
+                debugTask: plist["AndroidDebugTask"] as? String,
+                releaseTask: plist["AndroidReleaseTask"] as? String,
+                debugMetadata: plist["AndroidDebugMetadata"] as? String,
+                releaseMetadata: plist["AndroidReleaseMetadata"] as? String,
+                mappingDirectory: plist["AndroidMappingDirectory"] as? String
+            ), at: 0)
+            if storage.selectedAndroidPath == nil { storage.selectedAndroidPath = path }
+        }
+        if let path = plist["HarmonyProject"] as? String, !path.isEmpty,
+           !storage.harmony.contains(where: { $0.path == path }) {
+            let name = URL(fileURLWithPath: (path as NSString).expandingTildeInPath).lastPathComponent
+            storage.harmony.insert(ProjectProfile(
+                platform: .harmony,
+                name: name,
+                path: path,
+                packageName: (plist["HarmonyPackage"] as? String) ?? "",
+                ability: plist["HarmonyAbility"] as? String,
+                moduleName: plist["HarmonyModule"] as? String,
+                debugProduct: plist["HarmonyDebugProduct"] as? String,
+                releaseProduct: plist["HarmonyReleaseProduct"] as? String,
+                debugHap: plist["HarmonyDebugHap"] as? String,
+                releaseHap: plist["HarmonyReleaseHap"] as? String
+            ), at: 0)
+            if storage.selectedHarmonyPath == nil { storage.selectedHarmonyPath = path }
+        }
+        return storage
+    }
+
+    private static func saveStorage(_ storage: Storage) throws {
+        try FileManager.default.createDirectory(at: storeURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(storage).write(to: storeURL, options: .atomic)
+    }
+
+    static func profiles(for platform: ProjectProfile.Platform) -> [ProjectProfile] {
+        let storage = loadStorage()
+        return platform == .android ? storage.android : storage.harmony
+    }
+
+    static func selectedProfile(for platform: ProjectProfile.Platform) -> ProjectProfile? {
+        let storage = loadStorage()
+        let list = platform == .android ? storage.android : storage.harmony
+        let selected = platform == .android ? storage.selectedAndroidPath : storage.selectedHarmonyPath
+        return list.first(where: { $0.path == selected }) ?? list.first
+    }
+
+    static func upsertAndSelect(_ profile: ProjectProfile) throws {
+        var storage = loadStorage()
+        if profile.platform == .android {
+            if let idx = storage.android.firstIndex(where: { $0.path == profile.path }) {
+                storage.android[idx] = profile
+            } else {
+                storage.android.append(profile)
+            }
+            storage.selectedAndroidPath = profile.path
+        } else {
+            if let idx = storage.harmony.firstIndex(where: { $0.path == profile.path }) {
+                storage.harmony[idx] = profile
+            } else {
+                storage.harmony.append(profile)
+            }
+            storage.selectedHarmonyPath = profile.path
+        }
+        try saveStorage(storage)
+        try syncToPlist(profile)
+    }
+
+    static func select(path: String, platform: ProjectProfile.Platform) throws {
+        var storage = loadStorage()
+        let list = platform == .android ? storage.android : storage.harmony
+        guard let profile = list.first(where: { $0.path == path }) else { return }
+        if platform == .android { storage.selectedAndroidPath = path }
+        else { storage.selectedHarmonyPath = path }
+        try saveStorage(storage)
+        try syncToPlist(profile)
+    }
+
+    private static func syncToPlist(_ profile: ProjectProfile) throws {
+        var dict = ToolboxConfig.loadDictionary()
+        if profile.platform == .android {
+            dict["AndroidProject"] = profile.path
+            dict["AndroidPackage"] = profile.packageName
+            dict["AndroidDebugTask"] = profile.debugTask ?? ":app:assembleDebug"
+            dict["AndroidReleaseTask"] = profile.releaseTask ?? ":app:assembleRelease"
+            dict["AndroidDebugMetadata"] = profile.debugMetadata ?? "app/build/outputs/apk/debug/output-metadata.json"
+            dict["AndroidReleaseMetadata"] = profile.releaseMetadata ?? "app/build/outputs/apk/release/output-metadata.json"
+            dict["AndroidMappingDirectory"] = profile.mappingDirectory ?? "app/build/outputs/mapping"
+            if dict["AndroidHistoryDirectories"] == nil {
+                dict["AndroidHistoryDirectories"] = ["app/build/outputs/apk", "app/build/outputs/bundle", "app/build/outputs/mapping"]
+            }
+            if dict["AndroidCleanupDirectories"] == nil { dict["AndroidCleanupDirectories"] = [String]() }
+        } else {
+            dict["HarmonyProject"] = profile.path
+            dict["HarmonyPackage"] = profile.packageName
+            dict["HarmonyAbility"] = profile.ability ?? "EntryAbility"
+            dict["HarmonyModule"] = profile.moduleName ?? "entry@default"
+            dict["HarmonyDebugProduct"] = profile.debugProduct ?? "default"
+            dict["HarmonyReleaseProduct"] = profile.releaseProduct ?? "default"
+            dict["HarmonyDebugHap"] = profile.debugHap ?? "entry/build/default/outputs/default/entry-default-signed.hap"
+            dict["HarmonyReleaseHap"] = profile.releaseHap ?? "entry/build/default/outputs/default/entry-default-signed.hap"
+            if dict["HarmonyHistoryDirectories"] == nil { dict["HarmonyHistoryDirectories"] = [String]() }
+            if dict["HarmonyCleanupDirectories"] == nil { dict["HarmonyCleanupDirectories"] = [String]() }
+        }
+        try ToolboxConfig.saveDictionary(dict)
+    }
+}
+
+enum ProjectDetector {
+    static func detect(at directory: URL) -> ProjectProfile? {
+        detectAndroid(at: directory) ?? detectHarmony(at: directory)
+    }
+
+    static func detectAndroid(at directory: URL) -> ProjectProfile? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: directory.appendingPathComponent("gradlew").path) else { return nil }
+        let candidates = [
+            directory.appendingPathComponent("app/build.gradle.kts"),
+            directory.appendingPathComponent("app/build.gradle"),
+        ]
+        var packageName = ""
+        for file in candidates {
+            if let content = try? String(contentsOf: file, encoding: .utf8),
+               let found = firstCapture(in: content, pattern: #"applicationId\s*=?\s*["']([^"']+)["']"#) {
+                packageName = found
+                break
+            }
+        }
+        return ProjectProfile(
+            platform: .android,
+            name: directory.lastPathComponent,
+            path: directory.path,
+            packageName: packageName,
+            debugTask: ":app:assembleDebug",
+            releaseTask: ":app:assembleRelease",
+            debugMetadata: "app/build/outputs/apk/debug/output-metadata.json",
+            releaseMetadata: "app/build/outputs/apk/release/output-metadata.json",
+            mappingDirectory: "app/build/outputs/mapping"
+        )
+    }
+
+    static func detectHarmony(at directory: URL) -> ProjectProfile? {
+        let fm = FileManager.default
+        let hasBuildProfile = fm.fileExists(atPath: directory.appendingPathComponent("build-profile.json5").path)
+        let hasAppJson = fm.fileExists(atPath: directory.appendingPathComponent("AppScope/app.json5").path)
+        guard hasBuildProfile || hasAppJson else { return nil }
+
+        var bundleName = ""
+        if let appJson = try? String(contentsOf: directory.appendingPathComponent("AppScope/app.json5"), encoding: .utf8),
+           let found = firstCapture(in: appJson, pattern: #""bundleName"\s*:\s*"([^"]+)""#) {
+            bundleName = found
+        }
+        var ability = "EntryAbility"
+        if let moduleJson = try? String(contentsOf: directory.appendingPathComponent("entry/src/main/module.json5"), encoding: .utf8),
+           let found = firstCapture(in: moduleJson, pattern: #""mainElement"\s*:\s*"([^"]+)""#) {
+            ability = found
+        }
+        return ProjectProfile(
+            platform: .harmony,
+            name: directory.lastPathComponent,
+            path: directory.path,
+            packageName: bundleName,
+            ability: ability,
+            moduleName: "entry@default",
+            debugProduct: "default",
+            releaseProduct: "default",
+            debugHap: "entry/build/default/outputs/default/entry-default-signed.hap",
+            releaseHap: "entry/build/default/outputs/default/entry-default-signed.hap"
+        )
+    }
+
+    private static func firstCapture(in text: String, pattern: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              match.numberOfRanges > 1,
+              let range = Range(match.range(at: 1), in: text) else { return nil }
+        return String(text[range])
+    }
+}
+
+enum ModuleVisibility {
+    private static let harmonyKey = "showHarmonyModule"
+    private static let buglyKey = "showBuglyModule"
+
+    static var showHarmony: Bool {
+        get {
+            if CommandLine.arguments.contains("--check") || CommandLine.arguments.contains("--snapshot") { return true }
+            if UserDefaults.standard.object(forKey: harmonyKey) != nil {
+                return UserDefaults.standard.bool(forKey: harmonyKey)
+            }
+            return FileManager.default.fileExists(atPath: "/Applications/DevEco-Studio.app")
+                || ToolboxConfig.value("HarmonyProject") != nil
+        }
+        set { UserDefaults.standard.set(newValue, forKey: harmonyKey) }
+    }
+
+    static var showBugly: Bool {
+        get {
+            if CommandLine.arguments.contains("--check") || CommandLine.arguments.contains("--snapshot") { return true }
+            if UserDefaults.standard.object(forKey: buglyKey) != nil {
+                return UserDefaults.standard.bool(forKey: buglyKey)
+            }
+            return FileManager.default.fileExists(atPath: ToolboxConfig.buglyConfigURL.path)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: buglyKey) }
     }
 }
 
@@ -42,22 +343,22 @@ enum Tool: String, CaseIterable {
     var title: String {
         switch self {
         case .android: "Android"
-        case .harmony: "鸿蒙"
-        case .gradleCleanup: rawValue
-        case .cleanup: "清理构建产物"
-        case .screenshot: "手机截图"
-        case .uploadSymbol: "上传符号表"
+        case .harmony: L("鸿蒙", "HarmonyOS")
+        case .gradleCleanup: L(rawValue, "Gradle Cache Cleanup")
+        case .cleanup: L("清理构建产物", "Artifact Cleanup")
+        case .screenshot: L("手机截图", "Screenshot")
+        case .uploadSymbol: L("上传符号表", "Upload Symbols")
         }
     }
 
     var detail: String {
         switch self {
-        case .android: "打包 Android APK"
-        case .harmony: "打包鸿蒙 HAP"
-        case .gradleCleanup: "预览 Gradle 全局构建缓存，确认后移到废纸篓"
-        case .cleanup: "扫描已配置项目中可重建的构建目录（受 Git 忽略校验保护），确认后移到废纸篓"
-        case .screenshot: "截取 Android 或鸿蒙手机的当前屏幕，自动复制到剪贴板"
-        case .uploadSymbol: "将指定版本的 mapping 上传到 Bugly"
+        case .android: L("打包 Android APK", "Build Android APK")
+        case .harmony: L("打包鸿蒙 HAP", "Build HarmonyOS HAP")
+        case .gradleCleanup: L("预览 Gradle 全局构建缓存，确认后移到废纸篓", "Preview Gradle global build cache and move to Trash after confirmation")
+        case .cleanup: L("扫描已配置项目中可重建的构建目录（受 Git 忽略校验保护），确认后移到废纸篓", "Scan rebuildable build directories (protected by Git ignore checks) and move to Trash")
+        case .screenshot: L("截取 Android 或鸿蒙手机的当前屏幕，自动复制到剪贴板", "Capture the connected Android or HarmonyOS screen straight to clipboard")
+        case .uploadSymbol: L("将指定版本的 mapping 上传到 Bugly", "Upload mapping files for a release version to Bugly")
         }
     }
 
@@ -93,9 +394,20 @@ enum Tool: String, CaseIterable {
 
     /// Release 运行时在界面上显示的名字。
     func displayName(arguments: [String]) -> String {
-        if self == .android, arguments == ["--rebuild-channel"] { return "Android 渠道重打包" }
-        if self == .cleanup, arguments == ["--history"] { return "盘点历史构建" }
-        if self == .screenshot, arguments == ["--save-last"] { return "保存上次截图到桌面" }
+        if self == .android, arguments == ["--rebuild-channel"] { return L("Android 渠道重打包", "Android Channel Repack") }
+        if self == .cleanup, arguments == ["--history"] { return L("盘点历史构建", "History Inventory") }
+        if self == .screenshot, arguments == ["--save-last"] { return L("保存上次截图到桌面", "Save Last Screenshot") }
+        if AppLanguage.isEnglish {
+            let release = arguments.first == "--release"
+            switch self {
+            case .android: return release ? "Android Release" : "Android Debug"
+            case .harmony: return release ? "HarmonyOS Release" : "HarmonyOS Debug"
+            case .gradleCleanup: return "Gradle Cache Cleanup"
+            case .cleanup: return "Artifact Cleanup"
+            case .screenshot: return "Device Screenshot"
+            case .uploadSymbol: return "Upload Symbols"
+            }
+        }
         return arguments.first == "--release" ? rawValue.replacingOccurrences(of: " Debug", with: " Release") : rawValue
     }
 }
@@ -117,6 +429,20 @@ enum Page: Int, CaseIterable {
         }
     }
 
+    var localizedTitle: String {
+        guard AppLanguage.isEnglish else { return title }
+        switch self {
+        case .build: return "Build & Run"
+        case .screenshot: return "Screenshot"
+        case .logs: return "Device Logs"
+        case .cleanup: return "Build Artifacts"
+        case .cacheCleanup: return "Cache Cleanup"
+        case .upload: return "Upload Symbols"
+        case .settings: return "Settings"
+        default: return title
+        }
+    }
+
     var subtitle: String {
         switch self {
         case .build: "选择平台和包型生成安装包。要安装并启动，请使用顶部运行栏。"
@@ -126,6 +452,20 @@ enum Page: Int, CaseIterable {
         case .cacheCleanup: "查看可重建缓存的占用空间，确认后移到废纸篓。"
         case .upload: "把混淆 mapping 上传到 Bugly，便于还原崩溃堆栈。"
         case .settings: "开发工具箱的偏好设置。"
+        }
+    }
+
+    var localizedSubtitle: String {
+        guard AppLanguage.isEnglish else { return subtitle }
+        switch self {
+        case .build: return "Pick a platform and build variant. Use the top bar to install and launch on a device."
+        case .screenshot: return "Pick a connected device to capture its screen directly to your clipboard."
+        case .logs: return "Stream live logcat / hilog with combined filters and saved bookmarks."
+        case .cleanup: return "Reclaim disk space safely—directories are previewed before moving to Trash."
+        case .cacheCleanup: return "Inspect rebuildable cache usage and move selected caches to Trash after confirmation."
+        case .upload: return "Upload obfuscation mapping files to Bugly for crash symbolication."
+        case .settings: return "Preferences for Developer Toolbox."
+        default: return subtitle
         }
     }
 
@@ -150,6 +490,16 @@ enum Page: Int, CaseIterable {
         case .cacheCleanup: Tool.gradleCleanup.tint
         case .upload: .systemTeal
         case .settings: .systemGray
+        }
+    }
+
+    static func localizedSection(_ section: String) -> String {
+        guard AppLanguage.isEnglish else { return section }
+        switch section {
+        case "构建与发布": return "BUILD & RELEASE"
+        case "设备": return "DEVICES"
+        case "维护": return "MAINTENANCE"
+        default: return section
         }
     }
 

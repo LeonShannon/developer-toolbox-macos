@@ -154,7 +154,7 @@ final class StatusPill: NSView {
             spinner.widthAnchor.constraint(equalToConstant: 14),
             spinner.heightAnchor.constraint(equalToConstant: 14),
         ])
-        set(.idle, "空闲")
+        set(.idle, L("空闲", "Idle"))
     }
 
     required init?(coder: NSCoder) { nil }
@@ -222,7 +222,7 @@ final class DevicePicker: NSView {
         self.maxWidth = maxWidth
         super.init(frame: .zero)
         setupUI()
-        reload([], selected: nil, emptyTitle: "正在读取设备…")
+        reload([], selected: nil, emptyTitle: L("正在读取设备…", "Scanning devices…"))
     }
 
     required init?(coder: NSCoder) { nil }
@@ -251,7 +251,7 @@ final class DevicePicker: NSView {
         menuPicker.lineBreakMode = .byTruncatingMiddle
         menuPicker.translatesAutoresizingMaskIntoConstraints = false
         menuPicker.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        menuPicker.setAccessibilityLabel("选择设备")
+        menuPicker.setAccessibilityLabel(L("选择设备", "Select device"))
 
         addSubview(stack)
         addSubview(emptyLabel)
@@ -316,7 +316,7 @@ final class DevicePicker: NSView {
         stack.isHidden = usesDeviceMenu
         menuPicker.isHidden = !usesDeviceMenu
         if usesDeviceMenu {
-            if allowsEmptySelection { menuPicker.addItem(withTitle: "选择设备…") }
+            if allowsEmptySelection { menuPicker.addItem(withTitle: L("选择设备…", "Select device…")) }
             for (_, button) in items {
                 let item = NSMenuItem(title: button.title, action: nil, keyEquivalent: "")
                 item.toolTip = button.toolTip
