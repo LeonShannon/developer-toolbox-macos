@@ -119,7 +119,7 @@ def ignored_files(project, roots):
     return {os.fsdecode(name) for name in names.split(b"\0") if name}
 
 
-def tree_state(project, relative, ignored):
+def tree_state(project, relative, ignored, snapshot=True):
     """记录整组目录的身份和时间，确认后复核，避免拆散构建输出。
 
     返回 (entries, size_bytes, newest_mtime_ns, reason)。
@@ -153,7 +153,8 @@ def tree_state(project, relative, ignored):
                     newest_mtime_ns = info.st_mtime_ns
             else:
                 return None, size_bytes, newest_mtime_ns, "包含特殊设备/管道文件"
-            entries[path] = (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            if snapshot:
+                entries[path] = (info.st_dev, info.st_ino, info.st_mode, info.st_size,
                              info.st_mtime_ns, info.st_ctime_ns)
     except (FileNotFoundError, NotADirectoryError):
         return None, 0, 0, "扫描期间目录发生变化"
@@ -164,7 +165,7 @@ def tree_state(project, relative, ignored):
     return entries, size_bytes, newest_mtime_ns, None
 
 
-def cache_candidates(project, roots, days, require_git):
+def cache_candidates(project, roots, days, require_git, snapshot=True):
     existing = [root for root in roots if safe_is_dir(project / root)]
     if not existing:
         return {}, []
@@ -174,7 +175,7 @@ def cache_candidates(project, roots, days, require_git):
     candidates = {}
     skipped = []
     for relative in existing:
-        state, size_bytes, newest_mtime_ns, reason = tree_state(project, relative, ignored)
+        state, size_bytes, newest_mtime_ns, reason = tree_state(project, relative, ignored, snapshot)
         if state is None:
             if reason != "目录为空":
                 skipped.append((relative, size_bytes, reason))
@@ -233,7 +234,7 @@ def preview_all_caches(config):
             if not safe_is_dir(project):
                 continue
             try:
-                candidates, skipped = cache_candidates(project, roots, 0, require_git)
+                candidates, skipped = cache_candidates(project, roots, 0, require_git, snapshot=False)
             except (OSError, subprocess.CalledProcessError) as error:
                 details.append(f"  无法扫描 {name}：{error}")
                 continue
