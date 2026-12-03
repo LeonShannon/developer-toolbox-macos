@@ -258,7 +258,7 @@ final class LogController: NSObject, NSSearchFieldDelegate {
         proc.standardOutput = pipe
         proc.standardError = pipe
         do {
-            try proc.run()
+            try ToolboxProcesses.start(proc)
         } catch {
             textView.string = error.localizedDescription
             statusPill.set(.failure, "启动失败")
@@ -283,6 +283,7 @@ final class LogController: NSObject, NSSearchFieldDelegate {
                 if !filtered.isEmpty { logInbox.append(filtered) }
             }
             proc.waitUntilExit()
+            ToolboxProcesses.finished(proc)
             if let diagnostics = startFilter?.finishDiagnostics(exitCode: proc.terminationStatus), !diagnostics.isEmpty {
                 logInbox.append(diagnostics)
             }

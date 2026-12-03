@@ -142,7 +142,7 @@ final class ProcessRunner {
         stopButton.isHidden = false
 
         do {
-            try process.run()
+            try ToolboxProcesses.start(process)
         } catch {
             didFail = true
             let message = "无法启动：\(error.localizedDescription)"
@@ -192,6 +192,7 @@ final class ProcessRunner {
 
         readGroup.notify(queue: DispatchQueue.global(qos: .userInitiated)) { [weak self] in
             process.waitUntilExit()
+            ToolboxProcesses.finished(process)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.finishConfirmation(nil)

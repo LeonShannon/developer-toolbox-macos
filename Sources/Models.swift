@@ -197,6 +197,44 @@ struct Device: Equatable {
 
 // MARK: - 进程
 
+enum ToolboxProcesses {
+    private static let lock = NSLock()
+    private static var active: [ObjectIdentifier: Process] = [:]
+    private static var quitting = false
+
+    static func start(_ process: Process) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !quitting else { throw CocoaError(.userCancelled) }
+        try process.run()
+        active[ObjectIdentifier(process)] = process
+    }
+
+    static func finished(_ process: Process) {
+        lock.lock()
+        defer { lock.unlock() }
+        active.removeValue(forKey: ObjectIdentifier(process))
+    }
+
+    static func shutDown() {
+        lock.lock()
+        quitting = true
+        let owned = active.values.filter(\.isRunning).map { process -> pid_t in
+            let pid = process.processIdentifier
+            return getpgid(pid) == pid ? -pid : pid
+        }
+        active.removeAll()
+        lock.unlock()
+
+        for target in owned { kill(target, SIGTERM) }
+        for _ in 0..<20 {
+            if !owned.contains(where: { kill($0, 0) == 0 }) { return }
+            usleep(25_000)
+        }
+        for target in owned where kill(target, 0) == 0 { kill(target, SIGKILL) }
+    }
+}
+
 enum Shell {
     /// 同步执行并返回标准输出；启动失败或退出码非 0 时返回 nil。请在后台线程调用。
     static func capture(_ url: URL, _ arguments: [String]) -> Data? {
@@ -207,9 +245,10 @@ enum Shell {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return nil }
+        guard (try? ToolboxProcesses.start(process)) != nil else { return nil }
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
+        ToolboxProcesses.finished(process)
         return process.terminationStatus == 0 ? data : nil
     }
 

@@ -82,8 +82,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     func applicationDidBecomeActive(_ notification: Notification) { updateLoginControls() }
 
     func applicationWillTerminate(_ notification: Notification) {
-        logController.stop()
-        runner.terminate()
+        ToolboxProcesses.shutDown()
     }
 
     func windowWillClose(_ notification: Notification) {
