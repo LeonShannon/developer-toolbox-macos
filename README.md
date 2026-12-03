@@ -126,7 +126,9 @@ cp -n bugly.example.sh bugly.local.sh
 chmod 600 bugly.local.sh
 ```
 
-在 `bugly.local.sh` 中填入你自己的 Bugly App ID、App Key、包名以及上传工具 JAR 的绝对路径，`INPUT_MAPPING` 可设为默认 Mapping 路径。上传脚本会通过命令行参数将密钥传给 Bugly JAR。
+在 `bugly.local.sh` 中填写 App ID、包名和上传工具 JAR 的绝对路径，`INPUT_MAPPING` 可指定默认 Mapping 路径。
+
+打开 macOS「钥匙串访问」，在登录钥匙串中新建密码项目。项目名称填写 `developer-toolbox-macos.bugly`，账户填写同一个 App ID，密码填写 Bugly App Key。已有配置迁移时，保存密码后删除 `bugly.local.sh` 中的 `APP_KEY` 行。上传时脚本从钥匙串读取密钥，并通过命令行参数传给 Bugly JAR。
 
 > [!TIP]
 > `toolbox.local.plist`、`bugly.local.sh` 以及编译生成的二进制文件均已写入 `.gitignore`，不会意外提交到仓库。

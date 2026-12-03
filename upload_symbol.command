@@ -8,7 +8,6 @@ fi
 source "$config"
 : "${JAR_PATH:?请配置 JAR_PATH}"
 : "${APP_ID:?请配置 APP_ID}"
-: "${APP_KEY:?请配置 APP_KEY}"
 : "${BUNDLE_ID:?请配置 BUNDLE_ID}"
 PLATFORM="Android"
 INPUT_MAPPING="${INPUT_MAPPING:-}"
@@ -62,6 +61,10 @@ fi
 # read -p "请输入 Build 编号 (如 2，若没有则直接回车跳过): " BUILD_NO
 
 # 6. 执行上传
+if ! APP_KEY="$(/usr/bin/security find-generic-password -s developer-toolbox-macos.bugly -a "$APP_ID" -w)" || [ -z "$APP_KEY" ]; then
+    echo '无法从钥匙串读取 Bugly App Key，请按 README 配置并允许访问。' >&2
+    exit 2
+fi
 echo ""
 echo "🚀 开始上传符号表到 Bugly..."
 echo "--------------------------------------------------"

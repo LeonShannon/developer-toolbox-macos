@@ -126,7 +126,9 @@ cp -n bugly.example.sh bugly.local.sh
 chmod 600 bugly.local.sh
 ```
 
-Fill in your Bugly App ID, App Key, package name, and the absolute path to the Bugly upload JAR in `bugly.local.sh`. `INPUT_MAPPING` can point to your default mapping path.
+Set the App ID, package name, and absolute path to the upload JAR in `bugly.local.sh`. Use `INPUT_MAPPING` for an optional default mapping path.
+
+In macOS Keychain Access, create a password item in the login keychain. Set the item name to `developer-toolbox-macos.bugly`, the account to the same App ID, and the password to the Bugly App Key. When migrating, save the password before removing the `APP_KEY` line from `bugly.local.sh`. The upload script reads the key at runtime and passes it to the Bugly JAR as a command-line argument.
 
 > [!TIP]
 > `toolbox.local.plist`, `bugly.local.sh`, and compiled binaries are already listed in `.gitignore`.
