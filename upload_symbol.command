@@ -49,7 +49,7 @@ if [ "$#" -gt 0 ]; then
     fi
 else
 while true; do
-    read -p "请输入本次上传的 APP 版本号 (例如: 1.0.0): " APP_VERSION
+    read -p "请输入本次上传的 APP 版本号 (例如: 1.0.0): " APP_VERSION || exit 1
     if [ -n "$APP_VERSION" ]; then
         break
     else
