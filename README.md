@@ -66,7 +66,15 @@
 
 ## 快速开始
 
-### 方式一：下载预编译 Release 包（推荐，30 秒上手）
+### 方式一：发一句话给你的 Agent，自动装好（最省事）
+
+直接把下面这句话发给 **Claude Code / Codex / Cursor / OpenCode** 等 Coding Agent，约 10 秒即可完成本地编译、免 Gatekeeper 拦截签名并自动配置当前工程：
+
+```text
+帮我克隆 https://github.com/LeonShannon/developer-toolbox-macos.git 到 ~/DeveloperToolbox，运行 ./build.sh 编译并自检，根据我当前的 Android / 鸿蒙项目生成 toolbox.local.plist 后打开「开发工具箱.app」。
+```
+
+### 方式二：下载预编译 Release 包（30 秒上手）
 
 1. 前往仓库的 **Releases** 页面下载最新的 `DeveloperToolbox-*-macOS-universal.dmg`（或 `.zip`）。
 2. 将应用拖入 `/Applications` 并打开（辅助脚本已内嵌在 `.app` 包内，可独立运行）。
@@ -75,7 +83,7 @@
 > [!TIP]
 > 仅试用「手机截图」或「设备日志」时无需任何项目配置，连接已开启 USB 调试授权的真机即可直接使用。
 
-### 方式二：从源码构建并启动
+### 方式三：手动从源码构建并启动
 
 ```sh
 git clone https://github.com/LeonShannon/developer-toolbox-macos.git

@@ -66,7 +66,15 @@ A lightweight native Swift/AppKit macOS menu bar & desktop utility (~40 MB idle 
 
 ## Quick Start
 
-### Option 1: Download Prebuilt Release (Recommended, 30 Seconds)
+### Option 1: One-Prompt Install via Your AI Agent (Fastest)
+
+Paste this single sentence into **Claude Code, Codex, Cursor, or OpenCode**—it builds locally in ~10 seconds (no macOS Gatekeeper warning) and configures your current repo automatically:
+
+```text
+Clone https://github.com/LeonShannon/developer-toolbox-macos.git to ~/DeveloperToolbox, run ./build.sh to build and verify it, generate toolbox.local.plist for my current Android/HarmonyOS project, and open 开发工具箱.app.
+```
+
+### Option 2: Download Prebuilt Release (30 Seconds)
 
 1. Download the latest `DeveloperToolbox-*-macOS-universal.dmg` (or `.zip`) from the repository **Releases** page.
 2. Drag the app into `/Applications` and launch it (all helper scripts are bundled inside `.app`).
@@ -75,7 +83,7 @@ A lightweight native Swift/AppKit macOS menu bar & desktop utility (~40 MB idle 
 > [!TIP]
 > To try **Screenshot** or **Device Logs** right away, no project setup is needed—just connect an authorized USB device and open the app.
 
-### Option 2: Build from Source
+### Option 3: Build from Source Manually
 
 ```sh
 git clone https://github.com/LeonShannon/developer-toolbox-macos.git
