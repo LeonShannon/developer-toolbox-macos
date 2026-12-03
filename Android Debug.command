@@ -80,7 +80,12 @@ profile=Debug
 if [[ "$build_mode" == release ]]; then profile=Release; fi
 task=$(toolbox_require "Android${profile}Task")
 metadata=$(toolbox_require "Android${profile}Metadata")
-./gradlew "$task"
+if [[ "$build_mode" == release ]]; then
+  release_jvmargs="${ANDROID_RELEASE_JVMARGS:--Xmx4g -Dfile.encoding=UTF-8}"
+  ./gradlew "$task" --no-daemon "-Dorg.gradle.jvmargs=$release_jvmargs"
+else
+  ./gradlew "$task"
+fi
 metadata="$project/$metadata"
 apk=$(python3 -c 'import json,os,sys; p=sys.argv[1]; d=json.load(open(p)); e=d["elements"]; assert len(e)==1, "APK 数量不是一个，请检查构建产物"; print(os.path.join(os.path.dirname(p),e[0]["outputFile"]))' "$metadata")
 [ -f "$apk" ] || { echo "找不到 APK：$apk"; exit 1; }
