@@ -429,18 +429,18 @@ enum Page: Int, CaseIterable {
         }
     }
 
+    private static let englishTitles: [Page: String] = [
+        .build: "Build & Run",
+        .screenshot: "Screenshot",
+        .logs: "Device Logs",
+        .cleanup: "Build Artifacts",
+        .cacheCleanup: "Cache Cleanup",
+        .upload: "Upload Symbols",
+        .settings: "Settings",
+    ]
+
     var localizedTitle: String {
-        guard AppLanguage.isEnglish else { return title }
-        switch self {
-        case .build: return "Build & Run"
-        case .screenshot: return "Screenshot"
-        case .logs: return "Device Logs"
-        case .cleanup: return "Build Artifacts"
-        case .cacheCleanup: return "Cache Cleanup"
-        case .upload: return "Upload Symbols"
-        case .settings: return "Settings"
-        default: return title
-        }
+        AppLanguage.isEnglish ? (Self.englishTitles[self] ?? title) : title
     }
 
     var subtitle: String {
@@ -455,18 +455,18 @@ enum Page: Int, CaseIterable {
         }
     }
 
+    private static let englishSubtitles: [Page: String] = [
+        .build: "Pick a platform and build variant. Use the top bar to install and launch on a device.",
+        .screenshot: "Pick a connected device to capture its screen directly to your clipboard.",
+        .logs: "Stream live logcat / hilog with combined filters and saved bookmarks.",
+        .cleanup: "Reclaim disk space safely—directories are previewed before moving to Trash.",
+        .cacheCleanup: "Inspect rebuildable cache usage and move selected caches to Trash after confirmation.",
+        .upload: "Upload obfuscation mapping files to Bugly for crash symbolication.",
+        .settings: "Preferences for Developer Toolbox.",
+    ]
+
     var localizedSubtitle: String {
-        guard AppLanguage.isEnglish else { return subtitle }
-        switch self {
-        case .build: return "Pick a platform and build variant. Use the top bar to install and launch on a device."
-        case .screenshot: return "Pick a connected device to capture its screen directly to your clipboard."
-        case .logs: return "Stream live logcat / hilog with combined filters and saved bookmarks."
-        case .cleanup: return "Reclaim disk space safely—directories are previewed before moving to Trash."
-        case .cacheCleanup: return "Inspect rebuildable cache usage and move selected caches to Trash after confirmation."
-        case .upload: return "Upload obfuscation mapping files to Bugly for crash symbolication."
-        case .settings: return "Preferences for Developer Toolbox."
-        default: return subtitle
-        }
+        AppLanguage.isEnglish ? (Self.englishSubtitles[self] ?? subtitle) : subtitle
     }
 
     var symbol: String {

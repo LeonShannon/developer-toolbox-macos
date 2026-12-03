@@ -895,7 +895,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             return
         }
         runner.run(url, arguments: arguments, name: name ?? tool.displayName(arguments: arguments),
-                   workingDirectory: scriptsDirectory,
+                   workingDirectory: url.deletingLastPathComponent(),
                    needsConfirmation: arguments.contains("--confirm-stdin"),
                    packageExtension: tool == .android ? "apk" : tool == .harmony ? "hap" : nil)
     }
