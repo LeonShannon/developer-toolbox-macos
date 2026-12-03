@@ -94,6 +94,7 @@ final class LogController: NSObject, NSSearchFieldDelegate {
         pageView.addFullWidth(filterRow)
 
         compactToggle.bezelColor = UI.workbenchAccent
+        compactToggle.state = .on
         followToggle.bezelColor = UI.workbenchAccent
         compactToggle.toolTip = "仅显示时间、等级、Tag 和正文"
         followToggle.state = .off
