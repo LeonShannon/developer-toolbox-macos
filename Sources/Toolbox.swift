@@ -1,4 +1,5 @@
 import AppKit
+import ScreenCaptureKit
 import CoreServices
 import ServiceManagement
 
@@ -27,6 +28,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
                                                     target: nil, action: nil)
     private var refreshButton: ActionButton?
     private var runButton: ActionButton?
+    private let runStatus = UI.label("", size: 11, color: .secondaryLabelColor)
     private var isRefreshingDevices = false
 
     // 子模块
@@ -96,10 +98,12 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         let main = NSMenu()
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: ",").target = self
+        appMenu.addItem(.separator())
         let hide = appMenu.addItem(withTitle: "隐藏开发工具箱", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         hide.target = NSApp
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "退出开发工具箱", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "退出开发工具箱", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q").target = NSApp
         appItem.submenu = appMenu
         main.addItem(appItem)
 
@@ -123,6 +127,19 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         edit.addItem(withTitle: "查找日志…", action: #selector(findInLogs), keyEquivalent: "f").target = self
         editItem.submenu = edit
         main.addItem(editItem)
+        let viewItem = NSMenuItem()
+        let view = NSMenu(title: "显示")
+        for (index, page) in Page.sidebarLayout.flatMap({ $0.pages }).enumerated() {
+            let shortcut = index < 9 ? String(index + 1) : ""
+            let item = view.addItem(withTitle: page.title, action: #selector(openPageFromMenu(_:)), keyEquivalent: shortcut)
+            item.target = self
+            item.tag = page.rawValue
+        }
+        view.addItem(.separator())
+        let refresh = view.addItem(withTitle: "刷新设备", action: #selector(refreshDevices), keyEquivalent: "r")
+        refresh.target = self
+        viewItem.submenu = view
+        main.addItem(viewItem)
         NSApp.mainMenu = main
     }
 
@@ -130,11 +147,30 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         switch menuItem.action {
         case #selector(closeMainWindow): return window?.isVisible == true
         case #selector(findInLogs): return canFindInLogs
+        case #selector(refreshDevices): return !isRefreshingDevices
+        case #selector(openPageFromMenu(_:)):
+            menuItem.state = currentPage?.rawValue == menuItem.tag ? .on : .off
+            return true
         default: return true
         }
     }
 
     @objc private func closeMainWindow() { window?.performClose(nil) }
+
+    @objc private func showSettings() {
+        openPage(.settings)
+    }
+
+    @objc private func openPageFromMenu(_ item: NSMenuItem) {
+        guard let page = Page(rawValue: item.tag) else { return }
+        openPage(page)
+    }
+
+    private func openPage(_ page: Page) {
+        if window?.isKeyWindow != true { showWindow() }
+        selectPage(page)
+        window?.makeFirstResponder(sidebar)
+    }
 
     private var canFindInLogs: Bool {
         tabs.selectedTabViewItem?.identifier as? Int == Page.logs.rawValue
@@ -154,7 +190,9 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         NSApp.activate(ignoringOtherApps: true)
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         window?.makeKeyAndOrderFront(nil)
-        if shouldRefresh && !CommandLine.arguments.contains("--check") { refreshDevices() }
+        if shouldRefresh && !CommandLine.arguments.contains("--check") && !CommandLine.arguments.contains("--snapshot") {
+            refreshDevices()
+        }
     }
 
     private func buildWindow() {
@@ -164,6 +202,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                              backing: .buffered, defer: false)
         panel.title = "开发工具箱"
+        panel.appearance = NSAppearance(named: .aqua)
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
         panel.isMovableByWindowBackground = true
@@ -171,6 +210,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         panel.contentMinSize = NSSize(width: 880, height: 480)
         panel.delegate = self
         window = panel
+        runDevicePicker.prefersCompactMenu = width < 980
 
         tabs.tabViewType = .noTabsNoBorder
         for page in Page.allCases {
@@ -188,9 +228,11 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         sidebar.allowsEmptySelection = false
         sidebar.backgroundColor = .clear
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("page"))
-        column.width = 186
+        column.width = 170
+        column.resizingMask = .autoresizingMask
         sidebar.addTableColumn(column)
         sidebar.setAccessibilityLabel("工具导航")
+        sidebar.setAccessibilityIdentifier("tool-navigation")
         sidebar.reloadData()
 
         let sidebarScroll = NSScrollView()
@@ -201,56 +243,65 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         sidebarScroll.translatesAutoresizingMaskIntoConstraints = false
 
         let brand = UI.hstack([
-            IconBadge(symbol: "wrench.and.screwdriver.fill", tint: .controlAccentColor, size: 26, solid: true),
+            IconBadge(symbol: "wrench.and.screwdriver.fill", tint: UI.workbenchAccent, size: 26, solid: true),
             UI.label("开发工具箱", size: 14, weight: .semibold),
         ], spacing: 8)
         brand.translatesAutoresizingMaskIntoConstraints = false
 
-        let material = NSVisualEffectView()
-        material.material = .sidebar
-        material.blendingMode = .behindWindow
-        material.addSubview(brand)
-        material.addSubview(sidebarScroll)
+        let rail = NSView()
+        rail.addSubview(brand)
+        rail.addSubview(sidebarScroll)
 
-        let divider = UI.separator()
         let body = makeContentBody()
-        let root = NSView(frame: panel.contentLayoutRect)
-        root.wantsLayer = true
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        let root = NSVisualEffectView(frame: panel.contentLayoutRect)
+        root.material = .sidebar
+        root.blendingMode = .behindWindow
+        root.state = .active
         panel.contentView = root
 
-        for columnView in [material, divider, body] {
+        for columnView in [rail, body] {
             columnView.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(columnView)
-            columnView.topAnchor.constraint(equalTo: root.topAnchor).isActive = true
-            columnView.bottomAnchor.constraint(equalTo: root.bottomAnchor).isActive = true
         }
         NSLayoutConstraint.activate([
-            material.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            material.widthAnchor.constraint(equalToConstant: 204),
-            divider.leadingAnchor.constraint(equalTo: material.trailingAnchor),
-            divider.widthAnchor.constraint(equalToConstant: 1),
-            body.leadingAnchor.constraint(equalTo: divider.trailingAnchor),
+            rail.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 8),
+            rail.topAnchor.constraint(equalTo: root.topAnchor, constant: 6),
+            rail.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -8),
+            rail.widthAnchor.constraint(equalToConstant: 192),
+            body.leadingAnchor.constraint(equalTo: rail.trailingAnchor, constant: 4),
+            body.topAnchor.constraint(equalTo: root.topAnchor),
+            body.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             body.trailingAnchor.constraint(equalTo: root.trailingAnchor),
 
-            brand.leadingAnchor.constraint(equalTo: material.leadingAnchor, constant: 16),
-            brand.trailingAnchor.constraint(lessThanOrEqualTo: material.trailingAnchor, constant: -12),
-            brand.topAnchor.constraint(equalTo: material.topAnchor, constant: 34),
+            brand.leadingAnchor.constraint(equalTo: rail.leadingAnchor, constant: 16),
+            brand.trailingAnchor.constraint(lessThanOrEqualTo: rail.trailingAnchor, constant: -12),
+            brand.topAnchor.constraint(equalTo: rail.topAnchor, constant: 34),
 
-            sidebarScroll.leadingAnchor.constraint(equalTo: material.leadingAnchor, constant: 6),
-            sidebarScroll.trailingAnchor.constraint(equalTo: material.trailingAnchor, constant: -6),
+            sidebarScroll.leadingAnchor.constraint(equalTo: rail.leadingAnchor, constant: 6),
+            sidebarScroll.trailingAnchor.constraint(equalTo: rail.trailingAnchor, constant: -6),
             sidebarScroll.topAnchor.constraint(equalTo: brand.bottomAnchor, constant: 10),
-            sidebarScroll.bottomAnchor.constraint(equalTo: material.bottomAnchor, constant: -8),
+            sidebarScroll.bottomAnchor.constraint(equalTo: rail.bottomAnchor, constant: -8),
         ])
 
         selectPage(.build)
         panel.center()
+        if !CommandLine.arguments.contains("--check") && !CommandLine.arguments.contains("--snapshot") {
+            panel.setFrameUsingName("DeveloperToolboxMain")
+            panel.setFrameAutosaveName("DeveloperToolboxMain")
+        }
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        guard let panel = notification.object as? NSWindow, panel === window else { return }
+        runDevicePicker.prefersCompactMenu = panel.frame.width < 980
     }
 
     private func makeContentBody() -> NSView {
         tabs.setContentHuggingPriority(.init(1), for: .vertical)
         let container = UI.vstack([], spacing: 0)
         container.addFullWidth(makeRunBar())
-        container.addFullWidth(UI.separator())
         container.addFullWidth(tabs)
         container.addFullWidth(runner.container)
         return container
@@ -260,29 +311,41 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         runDevicePicker.onChange = { [weak self] _ in self?.updateRunButton() }
         runBuildPicker.selectedSegment = 0
         runBuildPicker.segmentStyle = .rounded
+        runBuildPicker.selectedSegmentBezelColor = UI.workbenchAccent
+        runStatus.isSelectable = false
         runBuildPicker.setAccessibilityLabel("运行包型")
+        runBuildPicker.setAccessibilityIdentifier("run-build-configuration")
 
         let refresh = ActionButton("刷新设备", symbol: "arrow.clockwise", style: .icon) { [weak self] in
             self?.refreshDevices()
         }
+        refresh.setAccessibilityIdentifier("run-refresh-devices")
         refreshButton = refresh
 
-        let run = ActionButton("运行", symbol: "play.fill", style: .prominent) { [weak self] in
+        let run = ActionButton("安装并启动", symbol: "play.fill", style: .prominent) { [weak self] in
             guard let self, let command = self.runCommand else { return }
             self.run(command.tool, command.arguments)
         }
+        run.setAccessibilityIdentifier("run-on-device")
+        run.toolTip = "打包、安装并启动到所选设备"
         runButton = run
         updateRunButton()
 
+        let heading = UI.vstack([
+            UI.label("运行到设备", size: 13, weight: .semibold),
+            runStatus,
+        ], spacing: 2)
         let bar = UI.hstack([
-            UI.spacer(),
-            UI.label("设备", size: 12, weight: .medium, color: .secondaryLabelColor),
+            heading,
             runDevicePicker,
-            runBuildPicker,
             refresh,
+            UI.spacer(),
+            runBuildPicker,
             run,
         ], spacing: 8)
-        bar.edgeInsets = NSEdgeInsets(top: 10, left: 24, bottom: 10, right: 24)
+        bar.setCustomSpacing(16, after: heading)
+        bar.setCustomSpacing(4, after: runDevicePicker)
+        bar.edgeInsets = NSEdgeInsets(top: 16, left: UI.pageMargin, bottom: 16, right: UI.pageMargin)
         return bar
     }
 
@@ -306,7 +369,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         if case .section = sidebarRows[row] { return 24 }
-        return 34
+        return 36
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -323,9 +386,13 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             return cell
         case .page(let page):
             let cell = NSTableCellView()
-            let badge = IconBadge(symbol: page.symbol, tint: page.tint, size: 22, solid: true)
+            let icon = NSImageView(image: NSImage(systemSymbolName: page.symbol, accessibilityDescription: nil) ?? NSImage())
+            icon.symbolConfiguration = .init(pointSize: 13, weight: .medium)
+            icon.setAccessibilityElement(false)
+            icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
             let label = UI.label(page.title, size: 13, weight: .medium)
-            let rowView = UI.hstack([badge, label], spacing: 9)
+            cell.setAccessibilityLabel(page.title)
+            let rowView = UI.hstack([icon, label], spacing: 8)
             cell.addSubview(rowView)
             rowView.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
@@ -344,14 +411,17 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
 
     private func updateRunnerVisibility() {
         guard let page = currentPage else { return }
+        runner.setBuildLayout(page == .build)
         runner.isHidden = page == .logs || (!runner.isRunning && page == .settings)
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
         let row = sidebar.selectedRow
         guard row >= 0, row < sidebarRows.count, case .page(let page) = sidebarRows[row] else { return }
+        let changedPage = currentPage != page
         tabs.selectTabViewItem(at: page.rawValue)
         updateRunnerVisibility()
+        if changedPage { UI.fadeIn(tabs) }
         if page == .settings { updateLoginControls() }
     }
 
@@ -361,6 +431,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             return false
         }) else { return }
         sidebar.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        sidebar.scrollRowToVisible(row)
     }
 
     // MARK: - 页面构建
@@ -371,33 +442,40 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
-        scroll.drawsBackground = false
+        scroll.backgroundColor = UI.workbenchBackground
+        scroll.drawsBackground = page != .build
 
         let document = FlippedView()
         scroll.documentView = document
         document.translatesAutoresizingMaskIntoConstraints = false
 
-        let stack = UI.vstack([], spacing: 14)
+        let stack = UI.vstack([], spacing: UI.sectionGap)
         document.addSubview(stack)
         stack.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
-            stack.topAnchor.constraint(equalTo: document.topAnchor, constant: 18),
-            stack.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -24),
-            stack.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -18),
+            stack.topAnchor.constraint(equalTo: document.topAnchor, constant: 16),
+            stack.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: UI.pageMargin),
+            stack.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -UI.pageMargin),
+            stack.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -16),
         ])
 
         let header = UI.vstack([
-            UI.label(page.title, size: 24, weight: .bold),
+            UI.label(page.title, size: UI.titleSize, weight: .semibold),
             UI.note(page.subtitle),
-        ], spacing: 3)
+        ], spacing: 4)
         stack.addFullWidth(header)
 
         switch page {
         case .build:
-            stack.addFullWidth(makeBuildCard(.android))
-            stack.addFullWidth(makeBuildCard(.harmony))
+            let platforms = Card(spacing: 8, insets: NSEdgeInsets(top: 10, left: UI.cardInset, bottom: 10, right: UI.cardInset))
+            platforms.addFullWidth(makeBuildRow(.android))
+            platforms.addFullWidth(UI.separator())
+            platforms.addFullWidth(makeBuildRow(.harmony))
+            stack.addFullWidth(platforms)
+            let compactHeight = scroll.heightAnchor.constraint(equalTo: document.heightAnchor)
+            compactHeight.priority = .defaultHigh
+            compactHeight.isActive = true
         case .screenshot:
             stack.addFullWidth(makeScreenshotCard())
         case .cleanup:
@@ -405,15 +483,17 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             stack.addFullWidth(makeCleanupCard())
         case .cacheCleanup:
             stack.addFullWidth(makeAllCachePreviewCard())
-            for (scope, title) in [
-                ("codex", "Codex"),
-                ("opencode", "OpenCode"),
-                ("android", "Android 项目"),
-                ("harmony", "鸿蒙项目"),
-            ] {
-                stack.addFullWidth(makeCleanupCard(cache: (scope, title)))
+            let sources = Card(spacing: 9)
+            for (scope, title) in [("codex", "Codex"), ("opencode", "OpenCode"),
+                                   ("android", "Android 项目"), ("harmony", "鸿蒙项目"), ("gradle", "Gradle 全局缓存")] {
+                if !sources.arrangedSubviews.isEmpty { sources.addFullWidth(UI.separator()) }
+                let gradle = scope == "gradle"
+                let buttons = cleanupActions(tool: gradle ? .gradleCleanup : .cleanup, name: "清理" + title) {
+                    gradle ? [] : ["--cache", scope]
+                }
+                sources.addFullWidth(UI.hstack([UI.label(title, size: 13, weight: .medium), UI.spacer(), buttons]))
             }
-            stack.addFullWidth(makeCleanupCard(.gradleCleanup))
+            stack.addFullWidth(sources)
         case .upload:
             stack.addFullWidth(makeUploadCard())
         case .settings:
@@ -425,21 +505,23 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         return scroll
     }
 
-    private func makeBuildCard(_ tool: Tool) -> Card {
-        let card = Card()
-        card.addFullWidth(UI.cardHeader(symbol: tool.symbol, tint: tool.tint, title: tool.title, detail: tool.detail))
+    private func makeBuildRow(_ tool: Tool) -> NSStackView {
+        let identity = UI.vstack([UI.label(tool.title, size: 14, weight: .semibold)], spacing: 2)
+        let row = UI.hstack([IconBadge(symbol: tool.symbol, tint: UI.workbenchAccent, size: 28), identity, UI.spacer()], spacing: 8)
         let debug = ActionButton("打包 Debug", symbol: "hammer") { [weak self] in self?.run(tool, ["1"]) }
         let release = ActionButton("打包 Release", symbol: "shippingbox") { [weak self] in
             self?.run(tool, ["--release", "1"])
         }
-        var buildButtons: [NSView] = [debug, release]
-        if tool == .android, ToolboxConfig.value("AndroidChannelTask") != nil {
-            buildButtons.append(ActionButton("重打渠道包", symbol: "shippingbox") { [weak self] in
-                self?.run(.android, ["--rebuild-channel"])
-            })
+        if let project = tool.project {
+            let pathLabel = UI.label(project, size: 11, color: .secondaryLabelColor)
+            pathLabel.lineBreakMode = .byTruncatingMiddle
+            pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            pathLabel.toolTip = project
+            identity.addArrangedSubview(pathLabel)
         }
-        let pathLabel = UI.label(tool.project ?? "", size: 11, weight: .regular, color: .tertiaryLabelColor)
-        card.addFullWidth(UI.hstack(buildButtons + [UI.spacer(), pathLabel], spacing: 10))
+        debug.contentTintColor = UI.workbenchAccent
+        row.addArrangedSubview(debug)
+        row.addArrangedSubview(release)
 
         let folders: [(String, String, Bool)]
         if tool == .android {
@@ -455,32 +537,49 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
                 ("打开 Release", "HarmonyReleaseHap", true),
             ]
         }
-        let folderButtons = folders.compactMap { title, key, isFile -> NSView? in
-            guard let path = ToolboxConfig.value(key) else { return nil }
-            return ActionButton(title, symbol: "folder") { [weak self] in
-                guard let self, let project = tool.project else { return }
-                let root = (project as NSString).expandingTildeInPath
-                let configuredURL = URL(fileURLWithPath: root, isDirectory: true).appendingPathComponent(path)
-                let folder = isFile ? configuredURL.deletingLastPathComponent() : configuredURL
-                var isDirectory: ObjCBool = false
-                guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory),
-                      isDirectory.boolValue else {
-                    self.showAlert("打包目录尚未生成", folder.path)
-                    return
-                }
-                if !NSWorkspace.shared.open(folder) {
-                    self.showAlert("无法打开打包目录", folder.path)
-                }
+        if let project = tool.project {
+            let root = URL(fileURLWithPath: (project as NSString).expandingTildeInPath, isDirectory: true)
+            let outputMenu = NSPopUpButton(frame: .zero, pullsDown: true)
+            outputMenu.bezelColor = UI.workbenchAccent
+            outputMenu.setAccessibilityLabel("\(tool.title) 打包产物")
+            outputMenu.addItem(withTitle: "打开产物目录")
+            for (title, key, isFile) in folders {
+                guard let path = ToolboxConfig.value(key) else { continue }
+                let url = root.appendingPathComponent(path)
+                let item = NSMenuItem(title: title, action: #selector(openBuildFolder(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = isFile ? url.deletingLastPathComponent() : url
+                outputMenu.menu?.addItem(item)
+            }
+            if tool == .android, ToolboxConfig.value("AndroidChannelTask") != nil {
+                let rebuild = NSMenuItem(title: "重打渠道包", action: #selector(rebuildChannel), keyEquivalent: "")
+                rebuild.target = self
+                outputMenu.menu?.addItem(rebuild)
+            }
+            if outputMenu.numberOfItems > 1 {
+                row.addArrangedSubview(outputMenu)
             }
         }
-        card.addFullWidth(UI.hstack(folderButtons + [UI.spacer()], spacing: 10))
-        return card
+        return row
+    }
+
+    @objc private func rebuildChannel() { run(.android, ["--rebuild-channel"]) }
+
+    @objc private func openBuildFolder(_ item: NSMenuItem) {
+        guard let folder = item.representedObject as? URL else { return }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            showAlert("打包目录尚未生成", folder.path)
+            return
+        }
+        if !NSWorkspace.shared.open(folder) {
+            showAlert("无法打开打包目录", folder.path)
+        }
     }
 
     private func makeScreenshotCard() -> Card {
         let card = Card()
-        let tool = Tool.screenshot
-        card.addFullWidth(UI.cardHeader(symbol: tool.symbol, tint: tool.tint, title: tool.title, detail: tool.detail))
 
         let picker = DevicePicker(allowsEmptySelection: false, maxWidth: 420)
         let refresh = ActionButton("刷新设备", symbol: "arrow.clockwise", style: .icon) { [weak self] in
@@ -503,97 +602,81 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             refresh,
             UI.spacer(),
             capture,
-            save,
         ], spacing: 8)
         card.addFullWidth(row)
+        card.addFullWidth(UI.separator())
+        card.addFullWidth(UI.hstack([UI.note("上次截图"), UI.spacer(), save]))
         return card
     }
 
     private func makeBuildHistoryCard() -> Card {
         let card = Card()
-        card.addFullWidth(UI.cardHeader(
-            symbol: "archivebox", tint: .systemBlue, title: "历史构建产物",
+        let heading = UI.cardHeader(
+            symbol: "archivebox", title: "历史构建产物",
             detail: "查看已配置项目的安装包、符号表和验收批次"
-        ))
+        )
         let preview = ActionButton("盘点历史构建", symbol: "eye") { [weak self] in
             self?.run(.cleanup, ["--history"])
         }
-        card.addFullWidth(UI.hstack([preview, UI.spacer()], spacing: 10))
+        card.addFullWidth(UI.hstack([heading, UI.spacer(), preview], spacing: 10))
         return card
     }
 
     private func makeAllCachePreviewCard() -> Card {
         let card = Card()
-        card.addFullWidth(UI.cardHeader(
-            symbol: "magnifyingglass.circle.fill", tint: .systemBlue, title: "缓存总览",
-            detail: "一键盘点所有可重建缓存的占用空间，再按需在下方选择清理。"
-        ))
-        let previewAll = ActionButton("一键预览全部缓存", symbol: "eye") { [weak self] in
+        let heading = UI.cardHeader(
+            symbol: "magnifyingglass.circle.fill", title: "缓存总览",
+            detail: "先查看各来源占用的空间，再选择要清理的缓存。"
+        )
+        let previewAll = ActionButton("预览全部", symbol: "eye", style: .prominent) { [weak self] in
             self?.run(.cleanup, ["--preview", "--cache", "all"], name: "预览全部缓存")
         }
-        card.addFullWidth(UI.hstack([previewAll, UI.spacer()], spacing: 10))
+        card.addFullWidth(UI.hstack([heading, UI.spacer(), previewAll], spacing: 10))
         card.addFullWidth(UI.note("点击下方任意「开始清理」后，需在输出框核对目录并输入 CLEAN 才会移至废纸篓。"))
         return card
     }
 
-    private func makeCleanupCard(_ tool: Tool = .cleanup, cache: (scope: String, title: String)? = nil) -> Card {
+    private func makeCleanupCard() -> Card {
         let card = Card()
-        let title = cache.map { "清理 \($0.title) 缓存" }
-        let baseArguments = cache.map { ["--cache", $0.scope] } ?? []
-        let isBuildCleanup = tool == .cleanup && cache == nil
-        let appearance = cache == nil ? tool : .gradleCleanup
-        card.addFullWidth(UI.cardHeader(
-            symbol: appearance.symbol, tint: appearance.tint, title: title ?? tool.title,
-            detail: cache == nil ? tool.detail : "预览可重建缓存，确认后移到废纸篓。"
-        ))
-
-        var agePicker: NSSegmentedControl?
-        if isBuildCleanup {
-            let picker = NSSegmentedControl(labels: ["全部", "超过 7 天", "超过 21 天"], trackingMode: .selectOne,
-                                            target: nil, action: nil)
-            picker.selectedSegment = 0
-            picker.segmentStyle = .rounded
-            picker.setAccessibilityLabel("清理时间范围")
-            agePicker = picker
-            card.addFullWidth(UI.hstack([
-                UI.label("时间范围", size: 12, weight: .medium, color: .secondaryLabelColor),
-                picker,
-                UI.spacer(),
-            ], spacing: 10))
+        let picker = NSSegmentedControl(labels: ["全部", "超过 7 天", "超过 21 天"], trackingMode: .selectOne,
+                                        target: nil, action: nil)
+        picker.selectedSegment = 0
+        picker.segmentStyle = .rounded
+        picker.selectedSegmentBezelColor = UI.workbenchAccent
+        picker.setAccessibilityLabel("清理时间范围")
+        card.addFullWidth(UI.cardHeader(symbol: "trash", title: "项目构建目录", detail: "按时间范围预览可清理的构建目录。"))
+        let actions = cleanupActions(tool: .cleanup, name: nil) {
+            ["--days", String([0, 7, 21][max(0, min(picker.selectedSegment, 2))])]
         }
+        card.addFullWidth(UI.hstack([UI.note("时间范围"), picker, UI.spacer(), actions]))
+        card.addFullWidth(UI.note("开始清理后，在下方核对目录并输入 CLEAN 确认。"))
+        return card
+    }
 
-        let resolvedArguments: () -> [String] = {
-            guard let picker = agePicker else { return baseArguments }
-            let days = [0, 7, 21][max(0, min(picker.selectedSegment, 2))]
-            return baseArguments + ["--days", String(days)]
-        }
+    private func cleanupActions(tool: Tool, name: String?, arguments: @escaping () -> [String]) -> NSStackView {
         let preview = ActionButton("仅预览", symbol: "eye") { [weak self] in
-            self?.run(tool, ["--preview"] + resolvedArguments(), name: title)
+            self?.run(tool, ["--preview"] + arguments(), name: name)
         }
         let clean = ActionButton("开始清理", symbol: "trash", style: .destructive) { [weak self] in
-            self?.run(tool, ["--confirm-stdin"] + resolvedArguments(), name: title)
+            self?.run(tool, ["--confirm-stdin"] + arguments(), name: name)
         }
-        card.addFullWidth(UI.hstack([preview, clean, UI.spacer()], spacing: 10))
-        if isBuildCleanup {
-            card.addFullWidth(UI.note("点击「开始清理」后，请在下方输出框核对目录并输入 CLEAN 确认。"))
-        }
-        return card
+        return UI.hstack([preview, clean], spacing: 10)
     }
 
     private func makeUploadCard() -> Card {
         let card = Card()
-        let tool = Tool.uploadSymbol
-        card.addFullWidth(UI.cardHeader(symbol: tool.symbol, tint: tool.tint, title: tool.title, detail: tool.detail))
 
         let version = NSTextField()
         version.placeholderString = "例如 3.30.41"
         version.setAccessibilityLabel("版本号")
         version.widthAnchor.constraint(equalToConstant: 170).isActive = true
 
+        let versionLabel = UI.note("版本号")
+        let mappingLabel = UI.note("符号表")
         let versionRow = UI.hstack([
-            UI.label("版本号", size: 12, weight: .medium, color: .secondaryLabelColor),
+            versionLabel,
             version,
-        ], spacing: 10)
+        ], spacing: 8)
         card.addFullWidth(versionRow)
 
         let mapping = UI.label("默认 mapping（Release 输出目录）", size: 12, color: .secondaryLabelColor)
@@ -621,7 +704,9 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             mapping.textColor = .secondaryLabelColor
             mapping.toolTip = nil
         }
-        card.addFullWidth(UI.hstack([pickerButton, resetButton, mapping], spacing: 8))
+        card.addFullWidth(UI.hstack([mappingLabel, mapping, UI.spacer(), pickerButton, resetButton], spacing: 8))
+        mappingLabel.widthAnchor.constraint(equalTo: versionLabel.widthAnchor).isActive = true
+        card.addFullWidth(UI.separator())
 
         let upload = ActionButton("上传到 Bugly", symbol: "arrow.up.circle.fill", style: .prominent) { [weak self] in
             let value = version.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -633,15 +718,16 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             let arguments = [value] + (mappingURL.map { [$0.path] } ?? [])
             self?.run(.uploadSymbol, arguments)
         }
-        card.addArrangedSubview(upload)
+        card.addFullWidth(UI.hstack([UI.spacer(), upload]))
         return card
     }
 
     private func makeSettingsLoginCard() -> Card {
         let card = Card()
-        card.addFullWidth(UI.cardHeader(symbol: "power", tint: .systemBlue,
+        card.addFullWidth(UI.cardHeader(symbol: "power",
                                         title: "启动项", detail: "登录 macOS 时自动在菜单栏启动开发工具箱。"))
         let login = NSButton(checkboxWithTitle: "登录时启动", target: self, action: #selector(toggleLogin))
+        login.bezelColor = UI.workbenchAccent
         loginButton = login
         let status = UI.note("")
         loginStatusLabel = status
@@ -651,9 +737,11 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
 
     private func makeSettingsInfoCard() -> Card {
         let card = Card()
-        card.addFullWidth(UI.cardHeader(symbol: "folder.badge.gearshape", tint: .systemGray,
+        card.addFullWidth(UI.cardHeader(symbol: "folder.badge.gearshape",
                                         title: "脚本目录与版本", detail: "工具箱直接调用同级目录下的 .command 脚本。"))
         let pathLabel = UI.label(scriptsDirectory.path, size: 12, color: .secondaryLabelColor)
+        pathLabel.toolTip = scriptsDirectory.path
+        pathLabel.isSelectable = true
         pathLabel.lineBreakMode = .byTruncatingMiddle
         pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let reveal = ActionButton("在 Finder 中打开", symbol: "folder") { [weak self] in
@@ -675,7 +763,16 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     }
 
     private func updateRunButton() {
-        runButton?.isEnabled = !isRefreshingDevices && !runner.isRunning && runCommand != nil
+        let canRun = !isRefreshingDevices && !runner.isRunning && runCommand != nil
+        runButton?.isEnabled = canRun
+        runButton?.bezelColor = canRun ? UI.workbenchAccent : nil
+        if isRefreshingDevices {
+            runStatus.stringValue = "正在读取设备…"
+        } else if runner.isRunning {
+            runStatus.stringValue = "任务执行中"
+        } else {
+            runStatus.stringValue = "打包 · 安装 · 启动"
+        }
     }
 
     private func scriptURL(_ tool: Tool) -> URL {
@@ -690,10 +787,11 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         }
         runner.run(url, arguments: arguments, name: name ?? tool.displayName(arguments: arguments),
                    workingDirectory: scriptsDirectory,
-                   needsConfirmation: arguments.contains("--confirm-stdin"))
+                   needsConfirmation: arguments.contains("--confirm-stdin"),
+                   packageExtension: tool == .android ? "apk" : tool == .harmony ? "hap" : nil)
     }
 
-    private func refreshDevices() {
+    @objc private func refreshDevices() {
         guard !isRefreshingDevices else { return }
         isRefreshingDevices = true
         refreshButton?.isEnabled = false
@@ -826,20 +924,31 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             guard tabs.selectedTabViewItem?.identifier as? Int == page.rawValue,
                   tabs.selectedTabViewItem?.view?.frame.width ?? 0 > 600,
                   runDevicePicker.window === window, runButton?.window === window,
-                  let header = runDevicePicker.superview, header.superview === tabs.superview,
-                  header.frame.minY >= tabs.frame.maxY else {
+                  let header = runDevicePicker.superview, let body = tabs.superview, header.isDescendant(of: body),
+                  header.convert(header.bounds, to: body).minY >= tabs.frame.maxY else {
                 print("侧栏页面布局失败", page, tabs.selectedTabViewItem?.identifier as Any,
                       tabs.frame, tabs.selectedTabViewItem?.view?.frame as Any)
                 exit(1)
             }
         }
 
+        guard checkShortcut(",", keyCode: 43), currentPage == .settings,
+              checkShortcut("4", keyCode: 21), currentPage == .logs else {
+            print("工具菜单快捷键检查失败")
+            exit(1)
+        }
+
         selectPage(.build)
         window?.contentView?.layoutSubtreeIfNeeded()
         guard let build = tabs.selectedTabViewItem?.view as? NSScrollView,
               let stack = build.documentView?.subviews.first as? NSStackView,
-              stack.arrangedSubviews.compactMap({ $0 as? Card }).count == 2,
-              stack.arrangedSubviews.compactMap({ $0 as? Card }).allSatisfy({ $0.frame.height > 90 }),
+              let platformRow = stack.arrangedSubviews.last as? NSStackView,
+              platformRow.arrangedSubviews.count == 3,
+              let androidRow = platformRow.arrangedSubviews.first as? NSStackView,
+              let harmonyRow = platformRow.arrangedSubviews.last as? NSStackView,
+              abs(androidRow.frame.midY - harmonyRow.frame.midY) >= androidRow.frame.height,
+              abs(androidRow.frame.width - harmonyRow.frame.width) < 1,
+              runner.container.frame.height > build.frame.height,
               !runner.isHidden else {
             print("打包页面卡片布局失败", tabs.selectedTabViewItem?.view?.frame as Any)
             exit(1)
@@ -878,7 +987,13 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         let extraDevices = devices + (0..<4).map { Device(platform: .android, serial: "多设备-\($0)", label: "测试设备 \($0)") }
         setDevices(extraDevices)
         guard runDevicePicker.devices.count == 6,
-              runCommand?.arguments.last == "B" else { exit(1) }
+              runCommand?.arguments.last == "B",
+              let deviceMenu = runDevicePicker.subviews.compactMap({ $0 as? NSPopUpButton }).first,
+              !deviceMenu.isHidden, deviceMenu.numberOfItems == 6 else { exit(1) }
+        deviceMenu.selectItem(at: 5)
+        guard deviceMenu.sendAction(deviceMenu.action, to: deviceMenu.target),
+              runDevicePicker.selectedDevice == extraDevices[5],
+              runCommand?.arguments.last == extraDevices[5].serial else { exit(1) }
 
         setDevices([devices[0]])
         guard runDevicePicker.selectedDevice == devices[0],
@@ -1002,11 +1117,17 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
                   self.runner.isStderrHighlightedForSelfTest,
                   self.runner.formattedErrorReportForAI().contains("退出码：7"),
                   self.runner.formattedErrorReportForAI().contains("错误输出"),
+                  self.runner.firstErrorForSelfTest == "错误输出",
+                  ProcessRunner.isLikelyErrorLine("e: file:///Example.kt:12 Unresolved reference"),
                   ProcessRunner.isLikelyErrorLine("ERROR: Build failed"),
                   !ProcessRunner.isLikelyErrorLine("Build succeeded with 0 errors"),
                   !ProcessRunner.isLikelyErrorLine("0 failed, build succeeded"),
                   !ProcessRunner.isLikelyErrorLine("Handling exception fallback safely") else {
-                print("内嵌日志或输出布局失败", self?.runner.isHidden as Any)
+                if let self, let window = self.window as? ToolboxWindow {
+                    print("内嵌日志或输出布局失败", self.logController.logScrollHeightForSelfTest,
+                          "日志页", self.currentPage == .logs, "输出已隐藏", self.runner.isHidden,
+                          "标题栏双击", window.shouldZoomOnDoubleClick(at: NSPoint(x: 300, y: window.frame.height - 24)))
+                }
                 exit(1)
             }
             guard self.logController.focusQueryFieldForSelfTest(),
@@ -1016,14 +1137,17 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
                 exit(1)
             }
             self.logController.hideFindBarForSelfTest()
+            NSApp.activate(ignoringOtherApps: true)
+            toolboxWindow.makeKeyAndOrderFront(nil)
             guard self.logController.focusQueryFieldForSelfTest(),
                   let editor = self.logController.queryFieldEditorForSelfTest(),
-                  NSApp.target(forAction: #selector(NSText.paste(_:))) as AnyObject? === editor,
-                  NSApp.mainMenu?.items.last?.submenu?.items.contains(where: {
+                  toolboxWindow.firstResponder === editor, editor.responds(to: #selector(NSText.paste(_:))),
+                  !toolboxWindow.isKeyWindow || NSApp.target(forAction: #selector(NSText.paste(_:))) as AnyObject? === editor,
+                  NSApp.mainMenu?.items.compactMap(\.submenu).flatMap(\.items).contains(where: {
                       $0.action == #selector(NSText.paste(_:)) && $0.keyEquivalent == "v"
                           && $0.keyEquivalentModifierMask == .command
                   }) == true else {
-                print("日志筛选框粘贴快捷键检查失败")
+                print("日志筛选框粘贴快捷键检查失败，窗口激活：", toolboxWindow.isKeyWindow, "编辑器：", self.logController.queryFieldEditorForSelfTest() != nil, "粘贴目标：", NSApp.target(forAction: #selector(NSText.paste(_:))).map { String(describing: type(of: $0)) } ?? "无")
                 exit(1)
             }
             self.logController.clearLogs()
@@ -1069,10 +1193,44 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     private func runSnapshot(to directory: URL) {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         showWindow()
+        if CommandLine.arguments.contains("--snapshot-minimum"), let window {
+            window.setContentSize(window.contentMinSize)
+        }
         setDevices([
             Device(platform: .android, serial: "emulator-5554", label: "Android Pixel 8 (emulator-5554)"),
             Device(platform: .harmony, serial: "demo-harmony", label: "鸿蒙演示设备"),
         ])
+        // 缓存视图无法还原窗口合成器绘制的玻璃。只采集本进程的工具箱窗口。
+        if #available(macOS 14.4, *), let window {
+            Task { @MainActor in
+                do {
+                    let content = try await SCShareableContent.currentProcess
+                    guard let ownWindow = content.windows.first(where: { Int($0.windowID) == window.windowNumber }) else {
+                        print("无法定位工具箱快照窗口")
+                        exit(1)
+                    }
+                    let filter = SCContentFilter(desktopIndependentWindow: ownWindow)
+                    let config = SCStreamConfiguration()
+                    config.width = Int(window.frame.width * window.backingScaleFactor)
+                    config.height = Int(window.frame.height * window.backingScaleFactor)
+                    config.ignoreShadowsSingleWindow = true
+                    config.showsCursor = false
+                    for page in Page.allCases {
+                        self.selectPage(page)
+                        window.contentView?.layoutSubtreeIfNeeded()
+                        try await Task.sleep(nanoseconds: 220_000_000)
+                        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                        guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { exit(1) }
+                        try png.write(to: directory.appendingPathComponent("page-\(page.rawValue)-\(page).png"))
+                    }
+                    exit(0)
+                } catch {
+                    print("生成窗口快照失败：", error.localizedDescription)
+                    exit(1)
+                }
+            }
+            return
+        }
         for page in Page.allCases {
             selectPage(page)
             window?.contentView?.layoutSubtreeIfNeeded()
@@ -1127,11 +1285,13 @@ private final class ToolboxWindow: NSWindow {
 }
 
 private final class SidebarRowView: NSTableRowView {
+    override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
+
     override func drawSelection(in dirtyRect: NSRect) {
         guard selectionHighlightStyle != .none else { return }
         let rect = bounds.insetBy(dx: 6, dy: 2)
         let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
-        NSColor.controlAccentColor.withAlphaComponent(0.15).setFill()
+        UI.workbenchAccent.withAlphaComponent(0.15).setFill()
         path.fill()
     }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 
 // MARK: - 按钮
 
@@ -13,6 +14,8 @@ final class ActionButton: NSButton {
         super.init(frame: .zero)
         self.title = style == .icon ? "" : title
         bezelStyle = .rounded
+        font = .systemFont(ofSize: 13, weight: style == .prominent ? .semibold : .regular)
+        controlSize = .regular
         target = self
         action = #selector(performAction)
         if let symbol {
@@ -21,9 +24,13 @@ final class ActionButton: NSButton {
             imageHugsTitle = true
         }
         switch style {
-        case .normal: break
+        case .normal:
+            if #available(macOS 26, *) {
+                bezelColor = UI.workbenchAccent
+                tintProminence = .secondary
+            }
         case .prominent:
-            bezelColor = .controlAccentColor
+            bezelColor = UI.workbenchAccent
             keyEquivalent = ""
         case .destructive:
             hasDestructiveAction = true
@@ -32,6 +39,13 @@ final class ActionButton: NSButton {
             toolTip = title
             setAccessibilityLabel(title)
         }
+    }
+
+    override var intrinsicContentSize: NSSize {
+        var size = super.intrinsicContentSize
+        size.height = max(size.height, 28)
+        if imagePosition == .imageOnly { size.width = max(size.width, 28) }
+        return size
     }
 
     required init?(coder: NSCoder) { nil }
@@ -48,7 +62,7 @@ final class Card: NSStackView {
     }
     override var wantsUpdateLayer: Bool { true }
 
-    init(spacing: CGFloat = 12, insets: NSEdgeInsets = NSEdgeInsets(top: 16, left: 18, bottom: 16, right: 18)) {
+    init(spacing: CGFloat = 12, insets: NSEdgeInsets = NSEdgeInsets(top: 16, left: UI.cardInset, bottom: 16, right: UI.cardInset)) {
         super.init(frame: .zero)
         orientation = .vertical
         alignment = .leading
@@ -112,6 +126,7 @@ final class StatusPill: NSView {
     private let spinner = NSProgressIndicator()
     private let icon = NSImageView()
     private let label = NSTextField(labelWithString: "")
+    private var displayedState: State?
     private var tint: NSColor = .secondaryLabelColor
     override var wantsUpdateLayer: Bool { true }
 
@@ -145,11 +160,13 @@ final class StatusPill: NSView {
     required init?(coder: NSCoder) { nil }
 
     func set(_ state: State, _ text: String) {
+        if let displayedState, displayedState != state { UI.fadeIn(self) }
+        displayedState = state
         label.stringValue = text
         let symbol: String?
         switch state {
         case .idle: tint = .secondaryLabelColor; symbol = "circle.fill"
-        case .running: tint = .controlAccentColor; symbol = nil
+        case .running: tint = UI.workbenchAccent; symbol = nil
         case .success: tint = .systemGreen; symbol = "checkmark.circle.fill"
         case .failure: tint = .systemRed; symbol = "xmark.circle.fill"
         }
@@ -177,14 +194,23 @@ final class StatusPill: NSView {
 
 // MARK: - 设备选择
 
-/// 设备单选框组：平铺展示已连接设备，点击一次即可切换。
+/// 设备较少时可直接切换，设备较多时通过菜单选择。
 final class DevicePicker: NSView {
     private let allowsEmptySelection: Bool
     private let maxWidth: CGFloat
     private let stack = NSStackView()
+    private let menuPicker = NSPopUpButton()
     private let emptyLabel = NSTextField(labelWithString: "")
     private var items: [(device: Device, button: NSButton)] = []
     private var currentSelection: Device?
+    var prefersCompactMenu = false {
+        didSet {
+            if oldValue != prefersCompactMenu && items.count == 2 {
+                reload(devices, selected: currentSelection, emptyTitle: emptyLabel.stringValue)
+            }
+        }
+    }
+    private var usesDeviceMenu: Bool { items.count > 2 || (items.count == 2 && prefersCompactMenu) }
 
     var onChange: ((Device?) -> Void)?
     var selectedDevice: Device? { currentSelection }
@@ -218,8 +244,18 @@ final class DevicePicker: NSView {
         emptyLabel.lineBreakMode = .byTruncatingTail
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        menuPicker.bezelColor = UI.workbenchAccent
+        menuPicker.target = self
+        menuPicker.action = #selector(menuSelectionChanged(_:))
+        menuPicker.controlSize = .small
+        menuPicker.lineBreakMode = .byTruncatingMiddle
+        menuPicker.translatesAutoresizingMaskIntoConstraints = false
+        menuPicker.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        menuPicker.setAccessibilityLabel("选择设备")
+
         addSubview(stack)
         addSubview(emptyLabel)
+        addSubview(menuPicker)
 
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 24),
@@ -229,6 +265,10 @@ final class DevicePicker: NSView {
             stack.trailingAnchor.constraint(equalTo: trailingAnchor),
             stack.topAnchor.constraint(equalTo: topAnchor),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            menuPicker.leadingAnchor.constraint(equalTo: leadingAnchor),
+            menuPicker.trailingAnchor.constraint(equalTo: trailingAnchor),
+            menuPicker.centerYAnchor.constraint(equalTo: centerYAnchor),
 
             emptyLabel.leadingAnchor.constraint(equalTo: leadingAnchor),
             emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
@@ -242,6 +282,8 @@ final class DevicePicker: NSView {
             entry.button.removeFromSuperview()
         }
         items.removeAll()
+        menuPicker.removeAllItems()
+        menuPicker.isHidden = true
 
         guard !devices.isEmpty else {
             currentSelection = nil
@@ -253,13 +295,13 @@ final class DevicePicker: NSView {
         }
 
         emptyLabel.isHidden = true
-        stack.isHidden = false
 
         let labelCounts = Dictionary(devices.map { ($0.label, 1) }, uniquingKeysWith: +)
         for (index, device) in devices.enumerated() {
             let duplicate = (labelCounts[device.label] ?? 0) > 1
             let title = duplicate ? "\(device.label) (\(device.serial.suffix(4)))" : device.label
             let button = NSButton(radioButtonWithTitle: title, target: self, action: #selector(radioClicked(_:)))
+            button.bezelColor = UI.workbenchAccent
             button.tag = index
             button.font = .systemFont(ofSize: 12.5, weight: .regular)
             button.controlSize = .small
@@ -269,6 +311,17 @@ final class DevicePicker: NSView {
             button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             stack.addArrangedSubview(button)
             items.append((device, button))
+        }
+
+        stack.isHidden = usesDeviceMenu
+        menuPicker.isHidden = !usesDeviceMenu
+        if usesDeviceMenu {
+            if allowsEmptySelection { menuPicker.addItem(withTitle: "选择设备…") }
+            for (_, button) in items {
+                let item = NSMenuItem(title: button.title, action: nil, keyEquivalent: "")
+                item.toolTip = button.toolTip
+                menuPicker.menu?.addItem(item)
+            }
         }
 
         select(selected)
@@ -302,7 +355,8 @@ final class DevicePicker: NSView {
             let textSize = emptyLabel.intrinsicContentSize
             return NSSize(width: min(maxWidth, max(80, textSize.width)), height: 24)
         }
-        return NSSize(width: min(maxWidth, max(80, stack.fittingSize.width)), height: 24)
+        let pickerWidth = usesDeviceMenu ? menuPicker.intrinsicContentSize.width : stack.fittingSize.width
+        return NSSize(width: min(maxWidth, max(80, pickerWidth)), height: 24)
     }
 
     private func setSelectedIndex(_ index: Int?) {
@@ -310,6 +364,16 @@ final class DevicePicker: NSView {
             entry.button.state = (idx == index) ? .on : .off
         }
         currentSelection = index.map { items[$0].device }
+        if usesDeviceMenu {
+            let selectedRow = index.map { $0 + (allowsEmptySelection ? 1 : 0) } ?? 0
+            menuPicker.selectItem(at: selectedRow)
+        }
+    }
+
+    @objc private func menuSelectionChanged(_ sender: NSPopUpButton) {
+        let index = sender.indexOfSelectedItem - (allowsEmptySelection ? 1 : 0)
+        setSelectedIndex(items.indices.contains(index) ? index : nil)
+        onChange?(currentSelection)
     }
 
     @objc private func radioClicked(_ sender: NSButton) {
@@ -327,6 +391,25 @@ final class FlippedView: NSView {
 }
 
 enum UI {
+    static let pageMargin: CGFloat = 24
+    static let sectionGap: CGFloat = 16
+    static let titleSize: CGFloat = 25
+    static let cardInset: CGFloat = 16
+
+    static func fadeIn(_ view: NSView) {
+        guard view.window?.isVisible == true, !view.isHiddenOrHasHiddenAncestor,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        view.wantsLayer = true
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.55
+        fade.toValue = 1
+        fade.duration = 0.16
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        view.layer?.add(fade, forKey: "toolboxReveal")
+    }
+
+    static let workbenchAccent = NSColor(srgbRed: 49.0 / 255, green: 95.0 / 255, blue: 196.0 / 255, alpha: 1)
+    static let workbenchBackground = NSColor(srgbRed: 0.96, green: 0.97, blue: 0.97, alpha: 1)
     static func label(_ text: String, size: CGFloat = 13, weight: NSFont.Weight = .regular,
                       color: NSColor = .labelColor) -> NSTextField {
         let field = NSTextField(labelWithString: text)
@@ -369,9 +452,9 @@ enum UI {
     }
 
     /// 卡片标题行：图标 + 标题 + 说明。
-    static func cardHeader(symbol: String, tint: NSColor, title: String, detail: String) -> NSStackView {
-        let labels = vstack([label(title, size: 15, weight: .semibold), note(detail)], spacing: 3)
-        let row = hstack([IconBadge(symbol: symbol, tint: tint, size: 38), labels], spacing: 12)
+    static func cardHeader(symbol: String, title: String, detail: String) -> NSStackView {
+        let labels = vstack([label(title, size: 15, weight: .semibold), note(detail)], spacing: 4)
+        let row = hstack([IconBadge(symbol: symbol, tint: workbenchAccent, size: 30), labels], spacing: 12)
         row.alignment = .centerY
         return row
     }

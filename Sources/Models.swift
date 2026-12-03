@@ -107,7 +107,7 @@ enum Page: Int, CaseIterable {
 
     var title: String {
         switch self {
-        case .build: "打包"
+        case .build: "打包与运行"
         case .screenshot: "手机截图"
         case .logs: "设备日志"
         case .cleanup: "清理构建产物"
@@ -119,8 +119,8 @@ enum Page: Int, CaseIterable {
 
     var subtitle: String {
         switch self {
-        case .build: "打包配置中的 Android 与鸿蒙安装包。安装并启动请使用右上角的「运行」。"
-        case .screenshot: "截取已连接手机的当前屏幕。"
+        case .build: "选择平台和包型生成安装包。要安装并启动，请使用顶部运行栏。"
+        case .screenshot: "选择设备后截图，图片会自动复制到剪贴板。"
         case .logs: "实时查看 logcat / hilog，支持组合筛选与收藏。"
         case .cleanup: "释放磁盘空间，移动前会先列出清单等待确认。"
         case .cacheCleanup: "查看可重建缓存的占用空间，确认后移到废纸篓。"

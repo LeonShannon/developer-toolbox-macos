@@ -9,8 +9,20 @@ final class ProcessRunner {
     private let copyErrorsButton = ActionButton("复制报错", symbol: "ladybug.fill", style: .destructive)
     private let copyOutputButton = ActionButton("复制输出", symbol: "doc.on.doc", style: .icon)
     private let clearButton = ActionButton("清空输出", symbol: "eraser", style: .icon)
+    private let latestButton = ActionButton("回到最新", symbol: "arrow.down")
+    private let revealButton = ActionButton("在 Finder 中显示安装包", symbol: "magnifyingglass")
+    private var packageExtension: String?
+    private var packageURL: URL?
+    private var firstMatchedRange: NSRange?
+    private var firstErrorRange: NSRange? { firstMatchedRange ?? stderrTextRanges.first }
+    var firstErrorForSelfTest: String? {
+        firstErrorRange.map { (outputView.string as NSString).substring(with: $0).trimmingCharacters(in: .newlines) }
+    }
     private let errorBanner = ErrorBanner()
     private let outputScroll: NSScrollView
+    private lazy var compactOutputHeight = outputScroll.heightAnchor.constraint(equalToConstant: 138)
+    private var buildLayout = false
+    private let title = UI.label("执行输出", size: 13, weight: .semibold)
     private let outputView: NSTextView
     private let confirmationRow = UI.hstack([], spacing: 8)
     private let confirmationField = NSTextField()
@@ -20,6 +32,8 @@ final class ProcessRunner {
     private var matchedErrorLines: [String] = []
     private var stderrLines: [String] = []
     private var stderrTextRanges: [NSRange] = []
+    private var matchedErrorCount = 0
+    private var reportedErrorCount: Int { matchedErrorCount > 0 ? matchedErrorCount : stderrTextRanges.count }
     private var hasRealOutput = false
     private var copyErrorsGeneration = 0
     private var copyOutputGeneration = 0
@@ -57,9 +71,8 @@ final class ProcessRunner {
     }
 
     private func setupUI() {
-        container.edgeInsets = NSEdgeInsets(top: 6, left: 24, bottom: 14, right: 24)
+        container.edgeInsets = NSEdgeInsets(top: 8, left: UI.pageMargin, bottom: 16, right: UI.pageMargin)
 
-        let title = UI.label("执行输出", size: 13, weight: .semibold)
         stopButton.isHidden = true
         stopButton.handler = { [weak self] in self?.terminate() }
         copyErrorsButton.isHidden = true
@@ -67,17 +80,38 @@ final class ProcessRunner {
         copyErrorsButton.handler = { [weak self] in self?.copyErrorsToPasteboard() }
         copyOutputButton.isEnabled = false
         copyOutputButton.handler = { [weak self] in self?.copyAllOutputToPasteboard() }
+        clearButton.isEnabled = false
         clearButton.handler = { [weak self] in self?.clearOutput() }
-        let header = UI.hstack([title, statusPill, UI.spacer(), stopButton, copyErrorsButton, copyOutputButton, clearButton], spacing: 8)
+        latestButton.isHidden = true
+        latestButton.handler = { [weak self] in self?.scrollToEnd() }
+        outputScroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(outputDidScroll),
+            name: NSView.boundsDidChangeNotification, object: outputScroll.contentView)
+        revealButton.isHidden = true
+        revealButton.handler = { [weak self] in
+            guard let self, let url = self.packageURL else { return }
+            guard self.isPackageFile(url) else {
+                self.revealButton.isHidden = true
+                self.onAlert?("安装包已移动或删除", url.path)
+                return
+            }
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
+        errorBanner.locate.handler = { [weak self] in
+            guard let self, let range = self.firstErrorRange else { return }
+            self.outputView.setSelectedRange(range)
+            self.outputView.scrollRangeToVisible(range)
+            self.outputView.showFindIndicator(for: range)
+        }
+        let header = UI.hstack([title, statusPill, UI.spacer(), revealButton, latestButton, stopButton, copyErrorsButton, copyOutputButton, clearButton], spacing: 8)
         card.addFullWidth(header)
 
         errorBanner.isHidden = true
         errorBanner.onCopy = { [weak self] in self?.copyErrorsToPasteboard() }
         card.addFullWidth(errorBanner)
 
-        outputView.string = "运行任务后，输出会显示在这里。"
-        outputView.textColor = .secondaryLabelColor
-        outputScroll.heightAnchor.constraint(equalToConstant: 138).isActive = true
+        outputScroll.isHidden = true
+        compactOutputHeight.isActive = true
         card.addFullWidth(outputScroll)
 
         confirmationField.placeholderString = "输入 CLEAN"
@@ -108,7 +142,14 @@ final class ProcessRunner {
         container.addFullWidth(card)
     }
 
-    func run(_ url: URL, arguments: [String], name: String, workingDirectory: URL, needsConfirmation: Bool) {
+    func setBuildLayout(_ enabled: Bool) {
+        buildLayout = enabled
+        compactOutputHeight.isActive = !enabled
+        outputScroll.isHidden = !enabled && !hasRealOutput && !isRunning
+        title.stringValue = enabled ? "构建输出" : "执行输出"
+    }
+
+    func run(_ url: URL, arguments: [String], name: String, workingDirectory: URL, needsConfirmation: Bool, packageExtension: String? = nil) {
         guard activeProcess == nil else {
             onAlert?("仍有任务在运行", "请等待当前任务结束或先停止它。")
             return
@@ -122,6 +163,7 @@ final class ProcessRunner {
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         environment["PYTHONUNBUFFERED"] = "1"
+        self.packageExtension = packageExtension
         process.environment = environment
         process.executableURL = url
         process.arguments = arguments
@@ -132,7 +174,9 @@ final class ProcessRunner {
 
         resetErrorState()
         hasRealOutput = true
+        outputScroll.isHidden = false
         copyOutputButton.isEnabled = true
+        clearButton.isEnabled = true
         lastTaskName = name
         lastCommandLine = ([url.path] + arguments).joined(separator: " ")
         lastWorkingDirectory = workingDirectory.path
@@ -146,8 +190,9 @@ final class ProcessRunner {
         } catch {
             didFail = true
             let message = "无法启动：\(error.localizedDescription)"
+            matchedErrorCount = 1
             matchedErrorLines.append(message)
-            appendOutput(message + "\n", isError: true)
+            firstMatchedRange = appendOutput(message + "\n", isError: true)
             updateErrorIndicators()
             statusPill.set(.failure, "启动失败 · \(name)")
             stopButton.isHidden = true
@@ -168,11 +213,16 @@ final class ProcessRunner {
                 while true {
                     let chunk = reader.availableData
                     if chunk.isEmpty { break }
-                    pending.append(chunk)
-                    guard let lastLine = pending.lastIndex(of: 10) else { continue }
-                    let text = String(decoding: pending[...lastLine], as: UTF8.self)
-                    pending = Data(pending.suffix(from: lastLine + 1))
-                    DispatchQueue.main.async {
+                    // Leave a trailing CR in pending so CRLF split across reads stays one newline.
+                    let searchable = chunk.last == 13 ? chunk.dropLast() : chunk[...]
+                    guard let end = searchable.lastIndex(where: { $0 == 10 || $0 == 13 }) else {
+                        pending.append(chunk)
+                        continue
+                    }
+                    pending.append(chunk[...end])
+                    let text = String(decoding: pending, as: UTF8.self)
+                    pending = Data(chunk.dropFirst(end - chunk.startIndex + 1))
+                    DispatchQueue.main.sync {
                         self?.handleOutputChunk(text, isErrorStream: isErrorStream,
                                                 needsConfirmation: needsConfirmation)
                     }
@@ -204,6 +254,7 @@ final class ProcessRunner {
                 }
                 let summary = success ? "\n执行结束。\n" : "\n执行失败，退出码 \(process.terminationStatus)。\n"
                 self.appendOutput(summary, color: success ? .systemGreen : .systemRed, isError: !success)
+                self.revealButton.isHidden = !(success && self.packageURL.map(self.isPackageFile) == true)
                 self.updateErrorIndicators()
                 self.statusPill.set(success ? .success : .failure, "\(success ? "已完成" : "执行失败") · \(name)")
                 self.stopButton.isHidden = true
@@ -240,23 +291,35 @@ final class ProcessRunner {
             hasRealOutput = true
             copyOutputButton.isEnabled = true
         }
+        let follow = isAtEnd
+        let storage = outputView.textStorage
+        storage?.beginEditing()
         let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
         for (index, rawLine) in lines.enumerated() {
             let line = String(rawLine)
             let suffix = index < lines.count - 1 ? "\n" : ""
             if line.isEmpty && suffix.isEmpty { continue }
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !isErrorStream, let packageExtension, line.hasPrefix("打包完成：/") {
+                let path = String(line.dropFirst("打包完成：".count))
+                let url = URL(fileURLWithPath: path)
+                if url.pathExtension.lowercased() == packageExtension { packageURL = url }
+            }
             let isMatchedError = !trimmed.isEmpty && Self.isLikelyErrorLine(trimmed)
             if isMatchedError {
-                matchedErrorLines.append(line)
+                matchedErrorCount += 1
+                if matchedErrorLines.count < 120 { matchedErrorLines.append(line) }
             } else if isErrorStream && !trimmed.isEmpty {
-                stderrLines.append(line)
+                if stderrLines.count < 120 { stderrLines.append(line) }
             }
-            let range = appendOutput(line + suffix, isError: isMatchedError)
+            let range = appendOutput(line + suffix, isError: isMatchedError, inBatch: true)
+            if isMatchedError && firstMatchedRange == nil { firstMatchedRange = range }
             if isErrorStream && !isMatchedError && !trimmed.isEmpty {
                 stderrTextRanges.append(range)
             }
         }
+        storage?.endEditing()
+        if follow { scrollToEnd() } else { latestButton.isHidden = false }
         if needsConfirmation, text.contains("输入 CLEAN 移到废纸篓") {
             confirmationRow.isHidden = false
             confirmationField.window?.makeFirstResponder(confirmationField)
@@ -264,7 +327,7 @@ final class ProcessRunner {
     }
 
     @discardableResult
-    private func appendOutput(_ text: String, color: NSColor? = nil, isError: Bool = false) -> NSRange {
+    private func appendOutput(_ text: String, color: NSColor? = nil, isError: Bool = false, inBatch: Bool = false) -> NSRange {
         let storage = outputView.textStorage
         let location = storage?.length ?? (outputView.string as NSString).length
         let length = (text as NSString).length
@@ -276,9 +339,29 @@ final class ProcessRunner {
         if isError {
             attributes[.backgroundColor] = NSColor.systemRed.withAlphaComponent(0.11)
         }
+        let follow = !inBatch && isAtEnd
         storage?.append(NSAttributedString(string: text, attributes: attributes))
-        outputView.scrollRangeToVisible(NSRange(location: location + length, length: 0))
+        if !inBatch {
+            if follow { scrollToEnd() } else { latestButton.isHidden = false }
+        }
         return NSRange(location: location, length: length)
+    }
+
+    private var isAtEnd: Bool {
+        outputView.bounds.maxY - outputScroll.documentVisibleRect.maxY <= 3
+    }
+
+    @objc private func outputDidScroll() {
+        if isAtEnd { latestButton.isHidden = true }
+    }
+
+    private func scrollToEnd() {
+        outputView.scrollRangeToVisible(NSRange(location: outputView.textStorage?.length ?? 0, length: 0))
+        latestButton.isHidden = true
+    }
+
+    private func isPackageFile(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
     }
 
     private func highlightStderrRanges() {
@@ -302,11 +385,18 @@ final class ProcessRunner {
         copyOutputButton.isEnabled = false
         resetErrorState()
         if activeProcess == nil {
+            outputScroll.isHidden = !buildLayout
+            clearButton.isEnabled = false
             statusPill.set(.idle, "空闲")
         }
     }
 
     private func resetErrorState() {
+        firstMatchedRange = nil
+        packageURL = nil
+        revealButton.isHidden = true
+        latestButton.isHidden = true
+        matchedErrorCount = 0
         matchedErrorLines.removeAll()
         stderrLines.removeAll()
         stderrTextRanges.removeAll()
@@ -318,15 +408,18 @@ final class ProcessRunner {
     private func updateErrorIndicators() {
         let showErrorUI = didFail
         copyErrorsButton.isHidden = !showErrorUI
+        let revealBanner = showErrorUI && errorBanner.isHidden
         errorBanner.isHidden = !showErrorUI
+        errorBanner.locate.isHidden = firstErrorRange == nil
         card.borderTint = showErrorUI ? NSColor.systemRed.withAlphaComponent(0.45) : nil
         if showErrorUI {
             let highlightedErrors = reportedErrorLines()
             let exitText = lastExitCode.map { "（退出码 \($0)）" } ?? ""
             let headline = !highlightedErrors.isEmpty
-                ? "执行失败\(exitText)，已提取 \(highlightedErrors.count) 行报错，可复制给 AI 修复"
+                ? "执行失败\(exitText)，已提取 \(reportedErrorCount) 行报错，可复制给 AI 修复"
                 : "任务执行失败\(exitText)，可复制日志给 AI 排查"
             errorBanner.setText(headline)
+            if revealBanner { UI.fadeIn(errorBanner) }
         }
     }
 
@@ -346,13 +439,12 @@ final class ProcessRunner {
         let errors = reportedErrorLines()
         if !errors.isEmpty {
             let excerpt = errors.prefix(120).joined(separator: "\n")
-            let truncated = errors.count > 120 ? "\n…（共 \(errors.count) 行报错，已截取前 120 行）" : ""
+            let truncated = reportedErrorCount > 120 ? "\n…（共 \(reportedErrorCount) 行报错，已截取前 120 行）" : ""
             sections.append("报错摘要：\n```text\n\(excerpt)\(truncated)\n```")
         }
 
         let allLines = outputView.string
             .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-            .map(String.init)
         let tail = allLines.suffix(60).joined(separator: "\n").trimmingCharacters(in: .newlines)
         if !tail.isEmpty {
             sections.append("完整输出末尾（最近 60 行）：\n```text\n\(tail)\n```")
@@ -407,12 +499,13 @@ final class ProcessRunner {
             "failure:", "segmentation fault", "command not found",
             "❌", "报错：", "报错:", "失败：", "失败:",
         ]
-        return markers.contains { lower.contains($0) }
+        return lower.hasPrefix("e: ") || markers.contains { lower.contains($0) }
     }
 }
 
 /// 检测到报错时在输出面板顶部展示的醒目提示条。
 private final class ErrorBanner: NSView {
+    let locate = ActionButton("定位首条报错", symbol: "scope")
     private let label = UI.label("", size: 12, weight: .semibold, color: .systemRed)
     private let copyButton = ActionButton("复制给 AI", symbol: "doc.on.doc", style: .destructive)
     private var flashGeneration = 0
@@ -428,7 +521,7 @@ private final class ErrorBanner: NSView {
         copyButton.controlSize = .small
         copyButton.handler = { [weak self] in self?.onCopy?() }
 
-        let row = UI.hstack([icon, label, UI.spacer(), copyButton], spacing: 8)
+        let row = UI.hstack([icon, label, UI.spacer(), locate, copyButton], spacing: 8)
         row.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
         addSubview(row)
         row.translatesAutoresizingMaskIntoConstraints = false

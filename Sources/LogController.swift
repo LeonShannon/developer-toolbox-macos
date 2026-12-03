@@ -54,11 +54,11 @@ final class LogController: NSObject, NSSearchFieldDelegate {
     }
 
     private func setupUI() {
-        pageView.edgeInsets = NSEdgeInsets(top: 18, left: 24, bottom: 16, right: 24)
+        pageView.wantsLayer = true
+        pageView.layer?.backgroundColor = UI.workbenchBackground.cgColor
+        pageView.edgeInsets = NSEdgeInsets(top: 16, left: UI.pageMargin, bottom: 16, right: UI.pageMargin)
 
-        let title = UI.label(Page.logs.title, size: 24, weight: .bold)
-        let subtitle = UI.note(Page.logs.subtitle)
-        let headerLabels = UI.vstack([title, subtitle], spacing: 3)
+        let title = UI.label(Page.logs.title, size: UI.titleSize, weight: .semibold)
         let refresh = ActionButton("刷新设备", symbol: "arrow.clockwise", style: .icon) { [weak self] in
             self?.onRefreshDevices?()
         }
@@ -71,30 +71,32 @@ final class LogController: NSObject, NSSearchFieldDelegate {
             if self.currentDevice?.identifies(device) == true, (self.process?.isRunning == true || self.isStarting) { return }
             self.start(device: device)
         }
-        let topRow = UI.hstack([headerLabels, UI.spacer(), devicePicker, refresh], spacing: 8)
+        refresh.setAccessibilityIdentifier("logs-refresh-devices")
+        let topRow = UI.hstack([title, UI.spacer(), devicePicker, refresh], spacing: 8)
         topRow.alignment = .centerY
         topRow.setContentHuggingPriority(.required, for: .vertical)
         pageView.addFullWidth(topRow)
 
-        // 工具栏卡片：筛选 + 收藏 + 状态与控制
-        let toolbarCard = Card(spacing: 10, insets: NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14))
-
         queryField.placeholderString = "package:mine tag:ExampleTag level:warn 关键词"
         queryField.toolTip = "package:mine 代表配置中的应用包名。可组合 package:、tag:、level:、message: 和关键词，带空格的词组用双引号。"
         queryField.setAccessibilityLabel("日志筛选")
+        queryField.setAccessibilityIdentifier("logs-filter")
         queryField.delegate = self
         queryField.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         favoriteButton.handler = { [weak self] in self?.toggleFavorite() }
 
+        favoritesPicker.bezelColor = UI.workbenchAccent
         favoritesPicker.target = self
         favoritesPicker.action = #selector(selectFavorite(_:))
         favoritesPicker.widthAnchor.constraint(equalToConstant: 112).isActive = true
         refreshFavorites()
 
         let filterRow = UI.hstack([queryField, favoriteButton, favoritesPicker], spacing: 8)
-        toolbarCard.addFullWidth(filterRow)
+        pageView.addFullWidth(filterRow)
 
+        compactToggle.bezelColor = UI.workbenchAccent
+        followToggle.bezelColor = UI.workbenchAccent
         compactToggle.toolTip = "仅显示时间、等级、Tag 和正文"
         followToggle.state = .off
         clearButton.toolTip = "清空工具箱中的日志，继续接收新日志"
@@ -112,24 +114,35 @@ final class LogController: NSObject, NSSearchFieldDelegate {
             clearButton,
             stopButton,
         ], spacing: 10)
-        toolbarCard.addFullWidth(controlsRow)
+        controlsRow.setContentHuggingPriority(.required, for: .vertical)
 
         packageStatus.isHidden = true
         packageStatus.textColor = .systemOrange
-        toolbarCard.addFullWidth(packageStatus)
-        toolbarCard.setContentHuggingPriority(.required, for: .vertical)
+        pageView.addFullWidth(packageStatus)
 
-        pageView.addFullWidth(toolbarCard)
-
-        // 日志正文卡片容器
-        let logCard = Card(spacing: 0, insets: NSEdgeInsets(top: 2, left: 2, bottom: 2, right: 2))
+        let logFrame = NSView()
+        logFrame.wantsLayer = true
+        logFrame.layer?.cornerRadius = 10
+        logFrame.layer?.cornerCurve = .continuous
+        logFrame.layer?.masksToBounds = true
+        logFrame.layer?.borderWidth = 1
+        logFrame.layer?.borderColor = NSColor.separatorColor.cgColor
+        logFrame.layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
+        logFrame.addSubview(logScroll)
+        logScroll.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            logScroll.leadingAnchor.constraint(equalTo: logFrame.leadingAnchor, constant: 1),
+            logScroll.trailingAnchor.constraint(equalTo: logFrame.trailingAnchor, constant: -1),
+            logScroll.topAnchor.constraint(equalTo: logFrame.topAnchor, constant: 1),
+            logScroll.bottomAnchor.constraint(equalTo: logFrame.bottomAnchor, constant: -1),
+        ])
         logScroll.setContentHuggingPriority(.init(1), for: .vertical)
-        logCard.setContentHuggingPriority(.init(1), for: .vertical)
-        logCard.addFullWidth(logScroll)
         logScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 160).isActive = true
-        pageView.addFullWidth(logCard)
+        textView.setAccessibilityLabel("日志正文")
+        pageView.addFullWidth(controlsRow)
+        pageView.addFullWidth(logFrame)
 
-        textView.string = "请在右上角选择一台设备以开始实时采集日志。"
+        textView.string = "选择本页右上角的设备后，日志会显示在这里。"
         textView.textColor = .secondaryLabelColor
     }
 
