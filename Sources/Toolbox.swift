@@ -34,6 +34,10 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     // 子模块
     private let runner = ProcessRunner()
     private lazy var logController = LogController { [weak self] in self?.refreshDevices() }
+    private lazy var wirelessController = WirelessController(
+        onDevicesMutated: { [weak self] in self?.refreshDevices() },
+        onAlert: { [weak self] title, detail in self?.showAlert(title, detail) }
+    )
 
     // 截图与设置控件
     private var screenshotDevicePicker: DevicePicker?
@@ -336,6 +340,11 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         refresh.setAccessibilityIdentifier("run-refresh-devices")
         refreshButton = refresh
 
+        let wireless = ActionButton(L("无线设备", "Wireless Devices"), symbol: "wifi", style: .icon) { [weak self] in
+            self?.openPage(.wireless)
+        }
+        wireless.setAccessibilityIdentifier("run-wireless-devices")
+
         let run = ActionButton(L("安装并启动", "Install & Launch"), symbol: "play.fill", style: .prominent) { [weak self] in
             guard let self, let command = self.runCommand else { return }
             self.run(command.tool, command.arguments)
@@ -353,12 +362,14 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             heading,
             runDevicePicker,
             refresh,
+            wireless,
             UI.spacer(),
             runBuildPicker,
             run,
         ], spacing: 8)
         bar.setCustomSpacing(16, after: heading)
         bar.setCustomSpacing(4, after: runDevicePicker)
+        bar.setCustomSpacing(4, after: refresh)
         bar.edgeInsets = NSEdgeInsets(top: 16, left: UI.pageMargin, bottom: 16, right: UI.pageMargin)
         return bar
     }
@@ -426,7 +437,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     private func updateRunnerVisibility() {
         guard let page = currentPage else { return }
         runner.setOutputTitle(isBuild: page == .build)
-        runner.isHidden = page == .logs || (!runner.isRunning && page == .settings)
+        runner.isHidden = page == .logs || (!runner.isRunning && (page == .settings || page == .wireless))
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
@@ -437,6 +448,9 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         updateRunnerVisibility()
         if changedPage { UI.fadeIn(tabs) }
         if page == .settings { updateLoginControls() }
+        if page == .wireless && !CommandLine.arguments.contains("--check") && !CommandLine.arguments.contains("--snapshot") {
+            wirelessController.scanWirelessDevices()
+        }
     }
 
     private func selectPage(_ page: Page) {
@@ -477,9 +491,14 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             UI.label(page.localizedTitle, size: UI.titleSize, weight: .semibold),
             UI.note(page.localizedSubtitle),
         ], spacing: 4)
-        let header: NSView = page == .build
-            ? UI.hstack([titleBlock, UI.spacer(), ActionButton(L("添加项目…", "Add Project…"), symbol: "folder.badge.plus") { [weak self] in self?.pickAndAddProject() }], spacing: 12)
-            : titleBlock
+        let header: NSView
+        if page == .build {
+            header = UI.hstack([titleBlock, UI.spacer(), ActionButton(L("添加项目…", "Add Project…"), symbol: "folder.badge.plus") { [weak self] in self?.pickAndAddProject() }], spacing: 12)
+        } else if page == .wireless {
+            header = UI.hstack([titleBlock, UI.spacer(), wirelessController.makeHeaderControls()], spacing: 12)
+        } else {
+            header = titleBlock
+        }
         stack.addFullWidth(header)
 
         switch page {
@@ -493,6 +512,8 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             stack.addFullWidth(platforms)
         case .screenshot:
             stack.addFullWidth(makeScreenshotCard())
+        case .wireless:
+            stack.addFullWidth(wirelessController.makeContentView())
         case .cleanup:
             stack.addFullWidth(makeBuildHistoryCard())
             stack.addFullWidth(makeCleanupCard())
@@ -921,6 +942,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         ModuleVisibility.showHarmony = (sender.state == .on)
         rebuildPage(.build)
         rebuildPage(.cacheCleanup)
+        wirelessController.refreshPlatformVisibility()
     }
 
     private func run(_ tool: Tool, _ arguments: [String], name: String? = nil) {
@@ -961,6 +983,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         let list = devices ?? []
         let emptyTitle = devices == nil ? "读取设备失败" : "未发现已授权设备"
         logController.updateDevices(list, emptyTitle: emptyTitle)
+        wirelessController.updateConnectedDevices(list)
 
         runDevicePicker.reload(list, selected: runDevicePicker.selectedDevice, emptyTitle: emptyTitle)
         updateRunButton()
@@ -1177,6 +1200,32 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         }
         statusButton.performClick(nil)
         guard window?.isVisible == true else { exit(1) }
+
+        // 无线设备解析与状态校验
+        let mdnsOutput = """
+        List of discovered mdns services
+        adb-TEST01-abc123	_adb-tls-pairing._tcp	192.168.1.105:41235
+        adb-TEST01-abc123	_adb-tls-connect._tcp.	192.168.1.105:37421
+        """
+        let parsedServices = WirelessManager.parseMdnsServices(mdnsOutput)
+        guard parsedServices.count == 2,
+              parsedServices[0].kind == .adbConnect,
+              parsedServices[0].endpoint == "192.168.1.105:37421",
+              parsedServices[1].kind == .adbPairing,
+              WirelessManager.normalizeEndpoint("192.168.1.105") == "192.168.1.105:5555",
+              WirelessManager.normalizeEndpoint("192.168.1.105:37421") == "192.168.1.105:37421",
+              WirelessManager.normalizeEndpoint("not an ip") == nil,
+              WirelessManager.parseIPv4(from: "192.168.1.0/24 dev wlan0 proto kernel scope link src 192.168.1.108") == "192.168.1.108",
+              WirelessManager.parseIPv4(from: "inet addr:192.168.1.109  Bcast:192.168.1.255") == "192.168.1.109",
+              WirelessManager.parseIPv4(from: "inet 127.0.0.1/8") == nil,
+              WirelessManager.extractHost(from: "192.168.1.108:37421") == "192.168.1.108",
+              WirelessManager.harmonyTargetState(for: "192.168.1.108:37421", in: "192.168.1.108:37421\tTCP\tUnauthorized\tlocalhost\n") == "Unauthorized",
+              WirelessManager.harmonyTargetState(for: "192.168.1.108:5555", in: "192.168.1.108:5555\tTCP\tConnected\tlocalhost\n") == "Connected",
+              Device(platform: .android, serial: "192.168.1.105:5555", label: "Pixel").isWireless,
+              !Device(platform: .android, serial: "USB123", label: "Pixel").isWireless else {
+            print("无线设备解析自检失败")
+            exit(1)
+        }
 
         // 日志解析与过滤校验
         let sample = LogLine("11-24 10:00:00.123 10234 123 456 E ExampleTag : Request Failed", android: true)

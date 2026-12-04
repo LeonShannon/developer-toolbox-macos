@@ -416,12 +416,14 @@ enum Tool: String, CaseIterable {
 
 enum Page: Int, CaseIterable {
     case build, screenshot, logs, cleanup, upload, settings, cacheCleanup
+    case wireless
 
     var title: String {
         switch self {
         case .build: "打包与运行"
         case .screenshot: "手机截图"
         case .logs: "设备日志"
+        case .wireless: "无线设备"
         case .cleanup: "清理构建产物"
         case .cacheCleanup: "清理缓存"
         case .upload: "上传符号"
@@ -433,6 +435,7 @@ enum Page: Int, CaseIterable {
         .build: "Build & Run",
         .screenshot: "Screenshot",
         .logs: "Device Logs",
+        .wireless: "Wireless Devices",
         .cleanup: "Build Artifacts",
         .cacheCleanup: "Cache Cleanup",
         .upload: "Upload Symbols",
@@ -448,6 +451,7 @@ enum Page: Int, CaseIterable {
         case .build: "选择平台和包型生成安装包。要安装并启动，请使用顶部运行栏。"
         case .screenshot: "选择设备后截图，图片会自动复制到剪贴板。"
         case .logs: "实时查看 logcat / hilog，支持组合筛选与收藏。"
+        case .wireless: "扫描局域网无线调试设备，一键连接或将 USB 设备切换为无线模式。"
         case .cleanup: "释放磁盘空间，移动前会先列出清单等待确认。"
         case .cacheCleanup: "查看可重建缓存的占用空间，确认后移到废纸篓。"
         case .upload: "把混淆 mapping 上传到 Bugly，便于还原崩溃堆栈。"
@@ -459,6 +463,7 @@ enum Page: Int, CaseIterable {
         .build: "Pick a platform and build variant. Use the top bar to install and launch on a device.",
         .screenshot: "Pick a connected device to capture its screen directly to your clipboard.",
         .logs: "Stream live logcat / hilog with combined filters and saved bookmarks.",
+        .wireless: "Scan LAN wireless debugging devices, connect in one click, or switch USB devices to Wi-Fi.",
         .cleanup: "Reclaim disk space safely—directories are previewed before moving to Trash.",
         .cacheCleanup: "Inspect rebuildable cache usage and move selected caches to Trash after confirmation.",
         .upload: "Upload obfuscation mapping files to Bugly for crash symbolication.",
@@ -474,6 +479,7 @@ enum Page: Int, CaseIterable {
         case .build: "hammer.fill"
         case .screenshot: "camera.viewfinder"
         case .logs: "list.bullet.rectangle.fill"
+        case .wireless: "wifi"
         case .cleanup: "trash.fill"
         case .cacheCleanup: Tool.gradleCleanup.symbol
         case .upload: "arrow.up.doc.fill"
@@ -486,6 +492,7 @@ enum Page: Int, CaseIterable {
         case .build: .systemGreen
         case .screenshot: .systemPurple
         case .logs: .systemIndigo
+        case .wireless: .systemBlue
         case .cleanup: .systemOrange
         case .cacheCleanup: Tool.gradleCleanup.tint
         case .upload: .systemTeal
@@ -506,7 +513,7 @@ enum Page: Int, CaseIterable {
     /// 侧栏排列：分组标题与页面。
     static let sidebarLayout: [(section: String, pages: [Page])] = [
         ("构建与发布", [.build, .upload]),
-        ("设备", [.screenshot, .logs]),
+        ("设备", [.screenshot, .logs, .wireless]),
         ("维护", [.cleanup, .cacheCleanup, .settings]),
     ]
 }
@@ -519,6 +526,7 @@ struct Device: Equatable {
         case harmony = "鸿蒙"
 
         var tint: NSColor { self == .android ? .systemGreen : .systemBlue }
+        var localizedName: String { self == .android ? "Android" : L("鸿蒙", "HarmonyOS") }
     }
 
     let platform: Platform
@@ -526,6 +534,7 @@ struct Device: Equatable {
     let label: String
 
     var isAndroid: Bool { platform == .android }
+    var isWireless: Bool { serial.contains(":") || serial.contains("._tcp") }
     var buildTool: Tool { isAndroid ? .android : .harmony }
 
     init(platform: Platform, serial: String, label: String) {
@@ -600,6 +609,26 @@ enum Shell {
         process.waitUntilExit()
         ToolboxProcesses.finished(process)
         return process.terminationStatus == 0 ? data : nil
+    }
+
+    /// 同步执行并合并标准输出与错误输出，返回退出码与文本。请在后台线程调用。
+    static func run(_ url: URL, _ arguments: [String]) -> (status: Int32, output: String) {
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = url
+        process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = pipe
+        process.standardError = pipe
+        do {
+            try ToolboxProcesses.start(process)
+        } catch {
+            return (-1, error.localizedDescription)
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        ToolboxProcesses.finished(process)
+        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
     }
 
     /// 解析 `pm list packages -U` 输出：包名 -> UID 集合。

@@ -121,7 +121,7 @@ final class IconBadge: NSView {
 
 /// 状态胶囊：空闲 / 运行中 / 成功 / 失败。
 final class StatusPill: NSView {
-    enum State { case idle, running, success, failure }
+    enum State { case idle, running, success, warning, failure }
 
     private let spinner = NSProgressIndicator()
     private let icon = NSImageView()
@@ -168,6 +168,7 @@ final class StatusPill: NSView {
         case .idle: tint = .secondaryLabelColor; symbol = "circle.fill"
         case .running: tint = UI.workbenchAccent; symbol = nil
         case .success: tint = .systemGreen; symbol = "checkmark.circle.fill"
+        case .warning: tint = .systemOrange; symbol = "exclamationmark.triangle.fill"
         case .failure: tint = .systemRed; symbol = "xmark.circle.fill"
         }
         if state == .running { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
@@ -299,14 +300,16 @@ final class DevicePicker: NSView {
         let labelCounts = Dictionary(devices.map { ($0.label, 1) }, uniquingKeysWith: +)
         for (index, device) in devices.enumerated() {
             let duplicate = (labelCounts[device.label] ?? 0) > 1
-            let title = duplicate ? "\(device.label) (\(device.serial.suffix(4)))" : device.label
+            let baseTitle = duplicate ? "\(device.label) (\(device.serial.suffix(4)))" : device.label
+            let title = device.isWireless ? "\(baseTitle) [Wi-Fi]" : baseTitle
             let button = NSButton(radioButtonWithTitle: title, target: self, action: #selector(radioClicked(_:)))
             button.bezelColor = UI.workbenchAccent
             button.tag = index
             button.font = .systemFont(ofSize: 12.5, weight: .regular)
             button.controlSize = .small
             button.lineBreakMode = .byTruncatingMiddle
-            button.toolTip = "\(device.platform.rawValue) · \(device.label) (\(device.serial))"
+            let mode = device.isWireless ? "Wi-Fi" : "USB"
+            button.toolTip = "\(device.platform.localizedName) · \(mode) · \(device.label) (\(device.serial))"
             button.setContentHuggingPriority(.required, for: .horizontal)
             button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             stack.addArrangedSubview(button)
