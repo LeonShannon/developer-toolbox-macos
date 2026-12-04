@@ -78,7 +78,7 @@ final class Card: NSStackView {
         layer.cornerRadius = 12
         layer.cornerCurve = .continuous
         layer.borderWidth = borderTint == nil ? 1 : 1.5
-        layer.backgroundColor = NSColor.controlBackgroundColor.cgColor
+        layer.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.82).cgColor
         layer.borderColor = (borderTint ?? NSColor.separatorColor.withAlphaComponent(0.25)).cgColor
     }
 }

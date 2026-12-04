@@ -40,6 +40,10 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     private var screenshotCaptureButton: ActionButton?
     private var loginButton: NSButton?
     private var loginStatusLabel: NSTextField?
+    private let frostedBackground = NSVisualEffectView()
+    private let backgroundTint = NSBox()
+    private let backgroundOpacityKey = "backgroundTintPercent"
+    private let backgroundOpacityLabel = UI.note("")
 
     // MARK: - 生命周期
 
@@ -213,6 +217,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         runDevicePicker.prefersCompactMenu = width < 980
 
         tabs.tabViewType = .noTabsNoBorder
+        tabs.drawsBackground = false
         for page in Page.allCases {
             let item = NSTabViewItem(identifier: page.rawValue)
             item.view = makePageView(page)
@@ -255,11 +260,20 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         let body = makeContentBody()
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        let root = NSVisualEffectView(frame: panel.contentLayoutRect)
-        root.material = .sidebar
-        root.blendingMode = .behindWindow
-        root.state = .active
+        let root = NSView(frame: panel.contentLayoutRect)
         panel.contentView = root
+        frostedBackground.material = .sidebar
+        frostedBackground.blendingMode = .behindWindow
+        frostedBackground.state = .active
+        frostedBackground.frame = root.bounds
+        frostedBackground.autoresizingMask = [.width, .height]
+        root.addSubview(frostedBackground)
+        backgroundTint.boxType = .custom
+        backgroundTint.borderWidth = 0
+        backgroundTint.fillColor = .windowBackgroundColor
+        backgroundTint.frame = root.bounds
+        backgroundTint.autoresizingMask = [.width, .height]
+        root.addSubview(backgroundTint)
 
         for columnView in [rail, body] {
             columnView.translatesAutoresizingMaskIntoConstraints = false
@@ -860,8 +874,18 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     private func makeSettingsPreferencesCard() -> Card {
         let card = Card()
         card.addFullWidth(UI.cardHeader(symbol: "globe",
-                                        title: L("语言与模块", "Language & Modules"),
-                                        detail: L("切换界面语言（重启后生效）或按需显示平台模块。", "Switch interface language (relaunch to apply) or toggle optional platform modules.")))
+                                        title: L("偏好设置", "Preferences"),
+                                        detail: L("调整窗口外观、界面语言（重启后生效）和平台模块。", "Adjust the window appearance, interface language (relaunch to apply), and platform modules.")))
+        let opacityTitle = L("磨砂底色不透明度", "Frosted background opacity")
+        let opacity = NSSlider(value: UserDefaults.standard.double(forKey: backgroundOpacityKey),
+                               minValue: 0, maxValue: 100, target: self, action: #selector(changeBackgroundOpacity(_:)))
+        opacity.isContinuous = true
+        opacity.setAccessibilityLabel(opacityTitle)
+        opacity.widthAnchor.constraint(equalToConstant: 150).isActive = true
+        backgroundOpacityLabel.widthAnchor.constraint(equalToConstant: 38).isActive = true
+        backgroundOpacityLabel.alignment = .right
+        applyBackgroundOpacity(opacity)
+        card.addFullWidth(UI.hstack([UI.note(opacityTitle), UI.spacer(), opacity, backgroundOpacityLabel], spacing: 10))
         let langPicker = NSSegmentedControl(labels: [L("跟随系统", "System"), "简体中文", "English"],
                                             trackingMode: .selectOne, target: self, action: #selector(languageChanged(_:)))
         langPicker.segmentStyle = .rounded
@@ -880,6 +904,17 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         let index = sender.selectedSegment
         guard AppLanguage.allCases.indices.contains(index) else { return }
         AppLanguage.preference = AppLanguage.allCases[index]
+    }
+
+    private func applyBackgroundOpacity(_ slider: NSSlider) {
+        let percent = slider.doubleValue.rounded()
+        backgroundTint.alphaValue = CGFloat(percent / 100)
+        backgroundOpacityLabel.stringValue = "\(Int(percent))%"
+    }
+
+    @objc private func changeBackgroundOpacity(_ sender: NSSlider) {
+        applyBackgroundOpacity(sender)
+        UserDefaults.standard.set(sender.doubleValue.rounded(), forKey: backgroundOpacityKey)
     }
 
     @objc private func toggleHarmonyModule(_ sender: NSButton) {
@@ -1052,6 +1087,20 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             print("工具菜单快捷键检查失败")
             exit(1)
         }
+
+        let opacity = NSSlider(value: 0, minValue: 0, maxValue: 100, target: nil, action: nil)
+        for percent in [0, 50, 100] {
+            opacity.integerValue = percent
+            applyBackgroundOpacity(opacity)
+            guard backgroundTint.alphaValue == CGFloat(percent) / 100,
+                  frostedBackground.alphaValue == 1,
+                  backgroundOpacityLabel.stringValue == "\(percent)%" else {
+                print("窗口底色不透明度自检失败")
+                exit(1)
+            }
+        }
+        opacity.doubleValue = UserDefaults.standard.double(forKey: backgroundOpacityKey)
+        applyBackgroundOpacity(opacity)
 
         selectPage(.build)
         window?.contentView?.layoutSubtreeIfNeeded()
