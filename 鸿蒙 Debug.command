@@ -52,7 +52,8 @@ if [ "$choice" = 2 ]; then
 fi
 
 profile=Debug
-if [[ "$build_mode" == release ]]; then profile=Release; fi
+# Release 模式可用调试签名装机，发布签名仅用于单独出包。
+if [[ "$build_mode" == release && "$choice" == 1 ]]; then profile=Release; fi
 product=$(toolbox_require "Harmony${profile}Product")
 module=$(toolbox_require HarmonyModule)
 hap=$(toolbox_require "Harmony${profile}Hap")
