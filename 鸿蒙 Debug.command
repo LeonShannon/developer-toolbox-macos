@@ -57,7 +57,25 @@ if [[ "$build_mode" == release && "$choice" == 1 ]]; then profile=Release; fi
 product=$(toolbox_require "Harmony${profile}Product")
 module=$(toolbox_require HarmonyModule)
 hap=$(toolbox_require "Harmony${profile}Hap")
-"$studio/tools/hvigor/bin/hvigorw" assembleHap --mode module -p "product=$product" -p "buildMode=$build_mode" -p "module=$module" --no-daemon
+# 全程非驻留独立进程：关闭仅服务于守护进程的跨次内存缓存与构建分析，按模式区分 Node 堆上限。
+hvigor_args=(
+  assembleHap
+  --mode module
+  -p "product=$product"
+  -p "buildMode=$build_mode"
+  -p "module=$module"
+  --analyze=false
+  --no-daemon
+  -c properties.hvigor.enableMemoryCache=false
+  -c properties.hvigor.pool.cache.capacity=0
+)
+if [[ "$build_mode" == release ]]; then
+  node_options="${HARMONY_RELEASE_NODE_OPTIONS:---max-old-space-size=6144}"
+else
+  node_options="${HARMONY_DEBUG_NODE_OPTIONS:---max-old-space-size=4096}"
+fi
+NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }$node_options" \
+  "$studio/tools/hvigor/bin/hvigorw" "${hvigor_args[@]}"
 hap="$project/$hap"
 [ -f "$hap" ] || { echo "找不到已签名 HAP：$hap"; exit 1; }
 echo "打包完成：$hap"
