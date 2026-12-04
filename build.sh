@@ -20,6 +20,10 @@ for script in \
     install -m 755 "$script" "$scripts_dest/$script"
 done
 
+if [[ -f ./build.local.sh && -x ./build.local.sh ]]; then
+    exec ./build.local.sh
+fi
+
 echo "正在编译 Sources/*.swift..."
 xcrun swiftc -target "$(uname -m)-apple-macos13.0" -O Sources/*.swift -o "$binary"
 
