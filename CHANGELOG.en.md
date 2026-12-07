@@ -2,7 +2,24 @@
 
 [简体中文](CHANGELOG.md) | English | [Back to README](README.en.md)
 
+## 2026-12-07
+
+- **Dark Mode, Native Material Layering & Menu Bar Polish**: Unlocked automatic Light/Dark appearance with layered macOS materials, adapting workbench accent colors and cards for Dark Mode, Reduce Transparency, and Increase Contrast; completed standard menu bar commands (`⇧⌘R` Install & Launch, `⌥⌘S` Hide/Show Sidebar, Minimize/Zoom/Bring All to Front) and added accessibility self-checks.
+- **Native Micro-Interaction Library & Accessibility**: Added native AppKit micro-interaction components (spinner rings, magnetic segmented controls, slide-to-confirm, wake sliders, fluid toggles, and stacked toasts) across buttons, refresh indicators, Wireless Devices, and Settings, with full keyboard focus, accessibility actions, hover-to-pause toasts, and top-bar alignment.
+- **Slide-to-Confirm Cleanup & Non-Blocking Copy Feedback**: Upgraded in-app cleanup confirmation to Slide-to-Confirm and added non-blocking toast notifications for copy actions.
+- **Post-Build Idle Reaper (`BuildReaper`), Log & Config Caching**: Added an automatic post-build idle daemon reaper (keeps Debug daemons warm and stops idle Gradle/Hvigor daemons after 15 min by default, reclaims Release builds after 3 min) with generation race-guards and idle trimming of oversized build logs; unified card design tokens, reduced idle log overhead, and added file-size/mtime validation to config caching.
+- **Build, Screenshot & Cleanup Script Performance**: Separated Debug warm-daemon acceleration from Release fast-reclaim and trimmed build/screenshot script overhead; accelerated artifact cleanup via reverse Git checks and streaming summaries, adding dynamic directory scanning and running-process warnings.
+
+## 2026-12-04
+
+- **Android & HarmonyOS Wireless Device Management**: Added the **Wireless Devices** page supporting Android mDNS LAN discovery, wireless pairing/connection, and HarmonyOS `hdc` wireless debugging (one-click USB-to-Wi-Fi switch, manual `IP:port` connection, history reconnect/disconnect, quick IP pre-fill for changing ports, and unauthorized device prompts).
+- **HarmonyOS Non-Daemon Build & Signing Improvements**: Disabled unnecessary memory cache and build analysis for non-daemon builds with mode-aware heap limits; switched HarmonyOS Release device installs to debug signing while keeping release signing for standalone builds.
+- **Window Background Opacity & Local Build Detection**: Added a window background opacity control in Settings and updated `build.sh` to automatically delegate to local build scripts when present.
+
 ## 2026-12-03
+
+- **Android Release Non-Daemon Build**: Switched Android Release builds to a non-daemon process with a default 4 GB heap limit to avoid lingering background memory usage.
+- **One-Prompt Agent Setup & Bilingual Fixes**: Added a one-sentence Coding Agent install prompt to the bilingual READMEs; eliminated bilingual mapping compiler warnings and fixed bundled script working directories for standalone app installs.
 
 - **Self-Contained Release Packaging, GUI Project Auto-Detection & Bilingual UI**: Bundled `.command` helper scripts into `.app/Contents/Resources/Scripts/` and added `release.sh` plus GitHub Actions workflow for Universal Binary (`arm64` + `x86_64`) `.dmg` / `.zip` releases; added **Add Project…** auto-detection for Android (`gradlew` / `applicationId`) and HarmonyOS (`build-profile.json5` / `bundleName` / `mainElement`) with multi-project switching; added English/Chinese UI switching and optional HarmonyOS module toggle.
 - **Upgraded Cache & Artifact Cleanup**: Added a dedicated **Cache Cleanup** page with **Daily Cleanup Preview** covering Codex, OpenCode, Android compile error logs (`.kotlin/errors`), HarmonyOS project caches, and standalone preview/cleanup for the Gradle global build cache; defaulted project build and project cache retention to the last 21 days and reduced memory usage during overview scans.

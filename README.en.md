@@ -18,20 +18,22 @@ A lightweight native Swift/AppKit macOS menu bar & desktop utility (~40 MB idle 
 ## Features
 
 - **Build & Run on Real Devices**
-  - Trigger **Android (APK)** and **HarmonyOS (HAP)** Debug / Release builds, or use the top **Run on Device** bar (with adaptive radio/dropdown device switching) to build, install, and launch in one click.
+  - Trigger **Android (APK)** and **HarmonyOS (HAP)** Debug / Release builds, or use the top **Run on Device** bar (with adaptive radio/dropdown device switching) to build, install, and launch in one click (`⇧⌘R`).
   - **Zero-Config Project Detection & Multi-Project Switching**: Click **Add Project…** to pick any Android (`gradlew` / `applicationId`) or HarmonyOS (`build-profile.json5` / `bundleName` / `mainElement`) repository—no manual plist editing required—and switch between multiple projects inline.
+  - **Post-Build Idle Daemon Reaper**: Keeps Gradle / Hvigor daemons warm during frequent Debug iterations and automatically stops them when idle (15 min default, configurable in Settings), reclaims Release builds after 3 min, and trims oversized build logs while idle.
   - Build packages standalone, reveal the generated APK/HAP in Finder right from the output bar, or open Debug / Release / Mapping / Channel output folders (with optional Android channel repackaging).
-  - Summon the window anytime from the macOS menu bar, toggle **Launch at Login**, switch **English / Chinese UI**, or hide optional HarmonyOS modules in Settings; use `⌘1`–`⌘7` and `⌘R` shortcuts, with automatic subprocess cleanup on quit.
+  - Supports macOS menu bar access, native **Dark Mode**, **window background opacity** control, and accessibility adaptations (Reduce Transparency, Increase Contrast, keyboard focus); toggle **Launch at Login**, **English / Chinese UI**, or optional HarmonyOS modules in Settings; use `⌘1`–`⌘8`, `⌥⌘S` (toggle sidebar), and `⌘R` shortcuts, with automatic subprocess cleanup on quit.
 - **Build Output & Copy Errors for AI**
-  - The bottom **Build Output / Execution Output** panel automatically fills remaining vertical space, supporting live streaming, task cancellation, full-output copy, and clear.
+  - The bottom **Build Output / Execution Output** panel automatically fills remaining vertical space, supporting live streaming, task cancellation, full-output copy (with non-blocking toast feedback), and clear.
   - Automatically highlights error lines on failure, jumps to the first error, and offers one-click **Copy for AI** (bundling task metadata, exit code, error summary, and trailing output context).
-- **Screenshots & Device Logs**
+- **Screenshots, Device Logs & Wireless Devices**
   - **Device Screenshot**: Capture the connected device screen straight to your clipboard, with an option to save the latest capture to Desktop.
   - **Device Logs**: Stream live `logcat` and `hilog` starting from the device's current timestamp (skipping stale buffered logs). **Compact View** is enabled by default, with `package:mine`, `tag:`, `level:`, `message:` filtering, `⌘F` in-log search, and saved filter bookmarks.
+  - **Wireless Devices**: Scan LAN Android devices via mDNS, pair/connect wirelessly, and manage HarmonyOS `hdc` wireless debugging (one-click USB-to-Wi-Fi switch, manual `IP:port` connect, history reconnect/disconnect, quick IP pre-fill for changing ports, and unauthorized device prompts).
 - **Artifact Inventory & Cache Cleanup**
-  - **Artifact Cleanup**: Read-only disk usage inventory of historical build outputs, plus time-filtered (`All` / `> 7 days` / `> 21 days`, defaulting to `> 21 days`) project build directory cleanup.
+  - **Artifact Cleanup**: Read-only disk usage inventory of historical build outputs; accelerated by reverse Git ignore checks and streaming summaries, with dynamic directory scanning, active-process warnings, and time-filtered (`All` / `> 7 days` / `> 21 days`, defaulting to `> 21 days`) project build directory cleanup.
   - **Cache Cleanup**: One-click **Daily Cleanup Preview** covering **Codex**, **OpenCode**, **Android compile error logs** (`.kotlin/errors`), and **HarmonyOS project caches** (`.hvigor/cache`, `.hvigor/project_caches`, retaining the last 21 days by default), plus standalone preview and cleanup for **Gradle global build cache** when disk space is tight.
-  - **Safety Guardrails**: Every cleanup previews reclaimable space first, requires typing `CLEAN` to confirm, re-verifies directory state, and moves eligible items to **Trash** (never `rm -rf`).
+  - **Safety Guardrails**: Every cleanup previews reclaimable space first, requires **Slide-to-Confirm** in the app (or typing `CLEAN` when running scripts directly in Terminal), re-verifies directory state, and moves eligible items to **Trash** (never `rm -rf`).
 - **Release Utilities**
   - **Symbol Upload**: Upload Bugly mapping files by app version (using the default Release directory or a selected file/folder), reading the App Key securely from macOS Keychain.
 
@@ -147,7 +149,7 @@ Project directory cleanup only moves a directory group to Trash when **all** of 
 1. The project path is a valid Git worktree root.
 2. Candidate files are ignored by `.gitignore` and untracked by Git.
 3. The directory group matches the selected age filter (`All` / `> 7 days` / `> 21 days` unmodified, defaulting to `> 21 days`; skipped groups report their size and reason).
-4. You review the preview, type `CLEAN` to confirm, and the directory state remains unchanged before moving.
+4. You review the preview, complete **Slide-to-Confirm** in the app (or type `CLEAN` in standalone CLI runs), and the directory state remains unchanged before moving.
 
 ---
 
@@ -185,12 +187,11 @@ In macOS Keychain Access, create a password item in the login keychain. Set the 
 
 ## Changelog
 
-- **2026-12-03** · **Self-Contained Release Packaging, GUI Project Auto-Detection & Bilingual UI**: Bundled scripts into `.app` with `release.sh` and GitHub Actions Universal DMG/ZIP releases; added **Add Project…** auto-detection for Android & HarmonyOS with multi-project switching; added English/Chinese UI switching and optional HarmonyOS module toggle.
-- **2026-12-03** · **Upgraded Cache & Artifact Cleanup**: Added a dedicated **Cache Cleanup** page with **Daily Cleanup Preview** (Codex, OpenCode, Android compile error logs, HarmonyOS project caches, plus standalone Gradle global build cache), defaulted project retention to 21 days, and reduced scan memory usage.
-- **2026-12-03** · **Compact Device Logs & Skip Stale History**: Filtered out historical buffered logs on stream start using the device's current timestamp, and enabled **Compact View** by default.
-- **2026-12-03** · **Keychain-Backed Bugly Symbol Upload**: Migrated Bugly App Key storage to macOS login Keychain (`developer-toolbox-macos.bugly`) and exited cleanly when the version prompt is closed.
-- **2026-12-03** · **Unified Workbench Background & Adaptive Output Panel**: Unified native macOS window material across all pages, expanded the output panel to fill remaining height, and added error highlighting, jump-to-first-error, and **Copy for AI**.
-- **2026-12-03** · **Upgraded Run Bar & Subprocess Cleanup**: Upgraded the top **Run on Device** bar with adaptive device switching and one-click **Install & Launch**, and ensured quitting cleanly terminates running child tasks.
+- **2026-12-07** · **Dark Mode, Native Material Layering & Accessibility Polish**: Unlocked automatic Light/Dark appearance with Reduce Transparency and Increase Contrast support; completed macOS menu bar commands (`⇧⌘R` Install & Launch, `⌥⌘S` Hide/Show Sidebar); added full keyboard focus, accessibility actions, and hover-to-pause stacked toasts.
+- **2026-12-07** · **Native Micro-Interaction Library & Slide-to-Confirm Cleanup**: Introduced native AppKit spinner rings, magnetic segmented controls, slide-to-confirm, wake sliders, fluid toggles, and stacked toasts; upgraded cleanup confirmation to slide-to-confirm with non-blocking copy toasts, unified card design tokens, and optimized idle log load & config caching.
+- **2026-12-07** · **Post-Build Idle Reaper & Build/Cleanup Performance**: Added `BuildReaper` to keep Debug daemons warm and automatically stop idle Gradle/Hvigor daemons (15 min Debug / 3 min Release) with generation race-guards and idle log trimming; sped up artifact cleanup via reverse Git checks, streaming summaries, dynamic scanning, and running-process warnings.
+- **2026-12-04** · **Android & HarmonyOS Wireless Device Management**: Added the **Wireless Devices** page supporting Android mDNS LAN discovery, wireless pairing/connection, and HarmonyOS `hdc` wireless debugging (USB-to-Wi-Fi switch, manual `IP:port`, quick IP pre-fill for changing ports, and unauthorized prompts).
+- **2026-12-04** · **Build Memory/Signing Tuning & Window Opacity**: Switched Android/HarmonyOS Release builds to non-daemon processes with mode-aware heap limits, used debug signing for HarmonyOS Release device installs (release signing for standalone builds only), and added a window background opacity setting.
 
 For the full history, see [CHANGELOG.en.md](CHANGELOG.en.md).
 
