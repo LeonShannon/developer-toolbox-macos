@@ -488,10 +488,10 @@ final class ProcessRunner {
         writeToPasteboard(report)
         copyErrorsGeneration += 1
         let generation = copyErrorsGeneration
-        copyErrorsButton.title = "已复制"
+        copyErrorsButton.title = L("已复制", "Copied")
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             guard let self, self.copyErrorsGeneration == generation else { return }
-            self.copyErrorsButton.title = "复制报错"
+            self.copyErrorsButton.title = L("复制报错", "Copy Errors")
         }
         errorBanner.flashCopied()
     }
@@ -503,10 +503,10 @@ final class ProcessRunner {
         writeToPasteboard(text)
         copyOutputGeneration += 1
         let generation = copyOutputGeneration
-        copyOutputButton.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "已复制")
+        copyOutputButton.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: L("已复制", "Copied"))
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             guard let self, self.copyOutputGeneration == generation else { return }
-            self.copyOutputButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "复制输出")
+            self.copyOutputButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: L("复制输出", "Copy Output"))
         }
     }
 
@@ -581,10 +581,10 @@ private final class ErrorBanner: NSView {
     func flashCopied() {
         flashGeneration += 1
         let generation = flashGeneration
-        copyButton.title = "已复制 ✓"
+        copyButton.title = L("已复制 ✓", "Copied ✓")
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             guard let self, self.flashGeneration == generation else { return }
-            self.copyButton.title = "复制给 AI"
+            self.copyButton.title = L("复制给 AI", "Copy for AI")
         }
     }
 }

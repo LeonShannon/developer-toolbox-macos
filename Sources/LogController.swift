@@ -119,14 +119,7 @@ final class LogController: NSObject, NSSearchFieldDelegate {
         packageStatus.textColor = .systemOrange
         pageView.addFullWidth(packageStatus)
 
-        let logFrame = NSView()
-        logFrame.wantsLayer = true
-        logFrame.layer?.cornerRadius = 10
-        logFrame.layer?.cornerCurve = .continuous
-        logFrame.layer?.masksToBounds = true
-        logFrame.layer?.borderWidth = 1
-        logFrame.layer?.borderColor = NSColor.separatorColor.cgColor
-        logFrame.layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
+        let logFrame = BorderedContainer(cornerRadius: UI.cardCornerRadius)
         logFrame.addSubview(logScroll)
         logScroll.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -317,14 +310,33 @@ final class LogController: NSObject, NSSearchFieldDelegate {
         var lastFilters: String?
         var parsed = LogQuery("", android: isAndroid)
         var lastUIDs: Set<Int>?
+        var lastUIDsLoaded = false
         var didFinish = false
         var wasFollowing = false
         var wasCompact = false
         let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        let levelAttributes: [[NSAttributedString.Key: Any]] = [
+            NSColor.textColor, .secondaryLabelColor, .systemBlue, .systemGreen,
+            .systemOrange, .systemRed, .systemPurple,
+        ].map { [.font: font, .foregroundColor: $0] }
 
         let pollTimer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             guard let self, self.inbox === logInbox else { return }
             let (chunk, skipped, exitCode) = logInbox.drain()
+            let filterStatePreview = self.queryText
+            let compactPreview = self.compactToggle.state == .on
+            let followingPreview = self.followToggle.state == .on
+            let uidsLoaded = packageUIDs != nil
+            let uidsPreview = packageUIDs?[parsed.package]
+            if chunk.isEmpty && !skipped && exitCode == nil
+                && filterStatePreview == lastFilters
+                && compactPreview == wasCompact
+                && uidsPreview == lastUIDs
+                && uidsLoaded == lastUIDsLoaded
+                && followingPreview == wasFollowing {
+                return
+            }
+            lastUIDsLoaded = uidsLoaded
             if skipped || self.discardPartialLine {
                 if let end = chunk.firstIndex(of: 10) {
                     self.partial = Data(chunk.suffix(from: end + 1))
@@ -393,9 +405,8 @@ final class LogController: NSObject, NSSearchFieldDelegate {
                 if rebuild || !newLines.isEmpty {
                     let output = NSMutableAttributedString()
                     for line in matched {
-                        output.append(NSAttributedString(string: line.displayText(compact: compact) + "\n", attributes: [
-                            .font: font, .foregroundColor: line.color,
-                        ]))
+                        let attrs = levelAttributes[min(max(line.level, 0), levelAttributes.count - 1)]
+                        output.append(NSAttributedString(string: line.displayText(compact: compact) + "\n", attributes: attrs))
                     }
                     if rebuild || output.length > 0 {
                         let clip = self.logScroll.contentView

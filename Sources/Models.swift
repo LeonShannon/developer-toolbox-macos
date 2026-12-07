@@ -41,11 +41,32 @@ enum ToolboxConfig {
         return supportDirectory.appendingPathComponent("bugly.local.sh")
     }
 
+    private static let cacheLock = NSLock()
+    private static var cachedPath: String?
+    private static var cachedMtime: Date?
+    private static var cachedDict: [String: Any] = [:]
+
     static func loadDictionary() -> [String: Any] {
-        guard let data = try? Data(contentsOf: activeConfigURL),
+        let url = activeConfigURL
+        let path = url.path
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate]) as? Date
+        cacheLock.lock()
+        if cachedPath == path, cachedMtime == mtime, mtime != nil {
+            let snapshot = cachedDict
+            cacheLock.unlock()
+            return snapshot
+        }
+        cacheLock.unlock()
+
+        guard let data = try? Data(contentsOf: url),
               let values = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any] else {
             return [:]
         }
+        cacheLock.lock()
+        cachedPath = path
+        cachedMtime = mtime
+        cachedDict = values
+        cacheLock.unlock()
         return values
     }
 
@@ -54,6 +75,12 @@ enum ToolboxConfig {
         try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = try PropertyListSerialization.data(fromPropertyList: values, format: .xml, options: 0)
         try data.write(to: target, options: .atomic)
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: target.path)[.modificationDate]) as? Date
+        cacheLock.lock()
+        cachedPath = target.path
+        cachedMtime = mtime
+        cachedDict = values
+        cacheLock.unlock()
     }
 
     static func value(_ key: String) -> String? {

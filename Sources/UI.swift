@@ -75,11 +75,35 @@ final class Card: NSStackView {
 
     override func updateLayer() {
         guard let layer else { return }
-        layer.cornerRadius = 12
+        layer.cornerRadius = UI.cardCornerRadius
         layer.cornerCurve = .continuous
         layer.borderWidth = borderTint == nil ? 1 : 1.5
-        layer.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.82).cgColor
-        layer.borderColor = (borderTint ?? NSColor.separatorColor.withAlphaComponent(0.25)).cgColor
+        layer.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(UI.cardBackgroundAlpha).cgColor
+        layer.borderColor = (borderTint ?? NSColor.separatorColor.withAlphaComponent(UI.cardBorderAlpha)).cgColor
+    }
+}
+
+/// 支持随系统外观动态刷新描边与底色的圆角容器（用于日志视图等嵌入区域）。
+final class BorderedContainer: NSView {
+    private let radius: CGFloat
+    override var wantsUpdateLayer: Bool { true }
+
+    init(cornerRadius: CGFloat = UI.innerCornerRadius) {
+        self.radius = cornerRadius
+        super.init(frame: .zero)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func updateLayer() {
+        guard let layer else { return }
+        layer.cornerRadius = radius
+        layer.cornerCurve = .continuous
+        layer.masksToBounds = true
+        layer.borderWidth = 1
+        layer.borderColor = NSColor.separatorColor.withAlphaComponent(UI.cardBorderAlpha).cgColor
+        layer.backgroundColor = NSColor.textBackgroundColor.cgColor
     }
 }
 
@@ -398,6 +422,10 @@ enum UI {
     static let sectionGap: CGFloat = 16
     static let titleSize: CGFloat = 25
     static let cardInset: CGFloat = 16
+    static let cardCornerRadius: CGFloat = 12
+    static let innerCornerRadius: CGFloat = 8
+    static let cardBackgroundAlpha: CGFloat = 0.82
+    static let cardBorderAlpha: CGFloat = 0.25
 
     static func fadeIn(_ view: NSView) {
         guard view.window?.isVisible == true, !view.isHiddenOrHasHiddenAncestor,
