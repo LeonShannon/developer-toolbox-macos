@@ -44,14 +44,17 @@ enum ToolboxConfig {
     private static let cacheLock = NSLock()
     private static var cachedPath: String?
     private static var cachedMtime: Date?
+    private static var cachedSize: UInt64?
     private static var cachedDict: [String: Any] = [:]
 
     static func loadDictionary() -> [String: Any] {
         let url = activeConfigURL
         let path = url.path
-        let mtime = (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate]) as? Date
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        let mtime = attrs?[.modificationDate] as? Date
+        let size = (attrs?[.size] as? NSNumber)?.uint64Value
         cacheLock.lock()
-        if cachedPath == path, cachedMtime == mtime, mtime != nil {
+        if cachedPath == path, cachedMtime == mtime, cachedSize == size, mtime != nil {
             let snapshot = cachedDict
             cacheLock.unlock()
             return snapshot
@@ -65,6 +68,7 @@ enum ToolboxConfig {
         cacheLock.lock()
         cachedPath = path
         cachedMtime = mtime
+        cachedSize = size
         cachedDict = values
         cacheLock.unlock()
         return values
@@ -75,10 +79,13 @@ enum ToolboxConfig {
         try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = try PropertyListSerialization.data(fromPropertyList: values, format: .xml, options: 0)
         try data.write(to: target, options: .atomic)
-        let mtime = (try? FileManager.default.attributesOfItem(atPath: target.path)[.modificationDate]) as? Date
+        let attrs = try? FileManager.default.attributesOfItem(atPath: target.path)
+        let mtime = attrs?[.modificationDate] as? Date
+        let size = (attrs?[.size] as? NSNumber)?.uint64Value
         cacheLock.lock()
         cachedPath = target.path
         cachedMtime = mtime
+        cachedSize = size
         cachedDict = values
         cacheLock.unlock()
     }

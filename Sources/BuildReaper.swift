@@ -10,6 +10,7 @@ final class BuildReaper {
 
     private let queue = DispatchQueue(label: "com.developer-toolbox.build-reaper", qos: .utility)
     private var timers: [ProjectProfile.Platform: DispatchSourceTimer] = [:]
+    private var generations: [ProjectProfile.Platform: Int] = [:]
     private let isToolboxBusy: () -> Bool
     private let onReaped: (ProjectProfile.Platform, String) -> Void
     private let onIdleTrim: () -> Void
@@ -59,10 +60,9 @@ final class BuildReaper {
     func cancelAll() {
         queue.async { [weak self] in
             guard let self else { return }
-            for (_, timer) in self.timers {
-                timer.cancel()
+            for platform in [ProjectProfile.Platform.android, .harmony] {
+                self.cancelLocked(platform: platform)
             }
-            self.timers.removeAll()
         }
     }
 
@@ -77,25 +77,32 @@ final class BuildReaper {
     private func schedule(platform: ProjectProfile.Platform, projectPath: String, afterSeconds delay: Int) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.cancelLocked(platform: platform)
+            let generation = self.cancelLocked(platform: platform)
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
             timer.schedule(deadline: .now() + .seconds(delay), leeway: .seconds(5))
             timer.setEventHandler { [weak self] in
-                self?.handleTimerFired(platform: platform, projectPath: projectPath)
+                self?.handleTimerFired(platform: platform, projectPath: projectPath, generation: generation)
             }
             self.timers[platform] = timer
             timer.resume()
         }
     }
 
-    private func cancelLocked(platform: ProjectProfile.Platform) {
+    @discardableResult
+    private func cancelLocked(platform: ProjectProfile.Platform) -> Int {
         if let existing = timers.removeValue(forKey: platform) {
             existing.cancel()
         }
+        let next = (generations[platform] ?? 0) + 1
+        generations[platform] = next
+        return next
     }
 
-    private func handleTimerFired(platform: ProjectProfile.Platform, projectPath: String) {
-        cancelLocked(platform: platform)
+    private func handleTimerFired(platform: ProjectProfile.Platform, projectPath: String, generation: Int) {
+        guard generations[platform] == generation else { return }
+        if let existing = timers.removeValue(forKey: platform) {
+            existing.cancel()
+        }
         guard Self.isEnabled else { return }
 
         DispatchQueue.main.async { [weak self] in
@@ -105,13 +112,13 @@ final class BuildReaper {
                 return
             }
             self.queue.async { [weak self] in
-                self?.executeReap(platform: platform, projectPath: projectPath)
+                self?.executeReap(platform: platform, projectPath: projectPath, generation: generation)
             }
         }
     }
 
-    private func executeReap(platform: ProjectProfile.Platform, projectPath: String) {
-        guard Self.isEnabled else { return }
+    private func executeReap(platform: ProjectProfile.Platform, projectPath: String, generation: Int) {
+        guard Self.isEnabled, generations[platform] == generation else { return }
         let outcome: ReapOutcome
         switch platform {
         case .android:
