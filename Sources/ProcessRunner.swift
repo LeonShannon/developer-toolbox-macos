@@ -23,8 +23,12 @@ final class ProcessRunner {
     private let title = UI.label(L("执行输出", "Output"), size: 13, weight: .semibold)
     private let outputView: NSTextView
     private let confirmationRow = UI.hstack([], spacing: 8)
-    private let confirmationField = NSTextField()
-
+    private lazy var slideToConfirm = SlideToConfirmView(
+        title: L("向右滑动确认移至废纸篓", "Slide to move to Trash"),
+        confirmedTitle: L("已确认清理", "Confirmed")
+    ) { [weak self] in
+        self?.finishConfirmation("CLEAN")
+    }
     private var activeProcess: Process?
     private var confirmationInput: FileHandle?
     private var matchedErrorLines: [String] = []
@@ -121,27 +125,15 @@ final class ProcessRunner {
         outputScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 96).isActive = true
         card.addFullWidth(outputScroll)
 
-        confirmationField.placeholderString = L("输入 CLEAN", "Type CLEAN")
-        confirmationField.setAccessibilityLabel(L("清理确认", "Cleanup confirmation"))
-        confirmationField.widthAnchor.constraint(equalToConstant: 140).isActive = true
-
         let warningIcon = NSImageView(image: NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil) ?? NSImage())
         warningIcon.contentTintColor = .systemOrange
-        let confirmButton = ActionButton(L("确认清理", "Move to Trash"), style: .destructive) { [weak self] in
-            guard let self else { return }
-            guard self.confirmationField.stringValue == "CLEAN" else {
-                self.onAlert?(L("请输入 CLEAN", "Type CLEAN"), L("核对输出中的清理目录后再确认。", "Review the listed directories above before confirming."))
-                return
-            }
-            self.finishConfirmation("CLEAN")
-        }
         let cancelButton = ActionButton(L("取消", "Cancel")) { [weak self] in
             self?.finishConfirmation("")
         }
         confirmationRow.addArrangedSubview(warningIcon)
-        confirmationRow.addArrangedSubview(UI.label(L("确认将以上目录移至废纸篓：", "Confirm moving listed folders to Trash:"), size: 12, weight: .medium))
-        confirmationRow.addArrangedSubview(confirmationField)
-        confirmationRow.addArrangedSubview(confirmButton)
+        confirmationRow.addArrangedSubview(UI.label(L("核对上方目录后确认清理：", "Review listed folders above:"), size: 12, weight: .medium))
+        confirmationRow.addArrangedSubview(slideToConfirm)
+        confirmationRow.addArrangedSubview(UI.spacer())
         confirmationRow.addArrangedSubview(cancelButton)
         confirmationRow.isHidden = true
         card.addFullWidth(confirmationRow)
@@ -280,7 +272,7 @@ final class ProcessRunner {
 
     func finishConfirmation(_ response: String?) {
         confirmationRow.isHidden = true
-        confirmationField.stringValue = ""
+        slideToConfirm.reset()
         guard let handle = confirmationInput else { return }
         confirmationInput = nil
         defer { try? handle.close() }
@@ -328,8 +320,8 @@ final class ProcessRunner {
         storage?.endEditing()
         if follow { scrollToEnd() } else { latestButton.isHidden = false }
         if needsConfirmation, text.contains("输入 CLEAN 移到废纸篓") {
+            slideToConfirm.reset()
             confirmationRow.isHidden = false
-            confirmationField.window?.makeFirstResponder(confirmationField)
         }
     }
 
@@ -494,6 +486,7 @@ final class ProcessRunner {
             self.copyErrorsButton.title = L("复制报错", "Copy Errors")
         }
         errorBanner.flashCopied()
+        ToastCenter.shared.show(L("已复制报错信息", "Error report copied"), detail: L("可直接粘贴给 AI 排查", "Ready to paste for debugging"), style: .success)
     }
 
     private func copyAllOutputToPasteboard() {
@@ -508,6 +501,7 @@ final class ProcessRunner {
             guard let self, self.copyOutputGeneration == generation else { return }
             self.copyOutputButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: L("复制输出", "Copy Output"))
         }
+        ToastCenter.shared.show(L("已复制全部输出", "Output copied"), style: .success)
     }
 
     private func writeToPasteboard(_ text: String) {
