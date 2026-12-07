@@ -12,6 +12,7 @@ else
 fi
 exec /usr/bin/env python3 - "$config_path" "$@" 3<&0 <<'PY'
 import argparse
+import hashlib
 import os
 import plistlib
 import stat
@@ -21,7 +22,7 @@ import tempfile
 import time
 from pathlib import Path
 
-ANDROID_CACHE_ROOTS = (".kotlin/errors",)
+ANDROID_CACHE_ROOTS = (".kotlin/errors", ".gradle/configuration-cache")
 DEFAULT_PROJECT_DAYS = 21
 HARMONY_CACHE_ROOTS = (".hvigor/cache", ".hvigor/project_caches")
 
@@ -103,86 +104,121 @@ def agent_caches(scope):
         return {"OpenCode": (cache_home, ("opencode",))}
     if scope == "codex":
         root = home / "Library/Application Support/Codex"
-        profiles = ("", "Default", "codex-browser-app",
-                    "Default/Partitions/codex-browser-app",
-                    "Default/Partitions/codex-mcp-app-sandbox%3Ashared")
+        profiles = ["", "Default", "codex-browser-app"]
+        partitions = root / "Default/Partitions"
+        if safe_is_dir(partitions) and not partitions.is_symlink():
+            try:
+                with os.scandir(partitions) as it:
+                    for entry in sorted(it, key=lambda e: e.name):
+                        if entry.is_dir(follow_symlinks=False):
+                            profiles.append(f"Default/Partitions/{entry.name}")
+            except OSError:
+                pass
         caches = ("Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache",
                   "GraphiteDawnCache", "GPUPersistentCache")
-        return {"Codex": (root, tuple(str(Path(profile) / cache) for profile in profiles for cache in caches))}
+        roots = tuple(dict.fromkeys(str(Path(profile) / cache) for profile in profiles for cache in caches))
+        return {"Codex": (root, roots)}
     return {}
 
 
-def ignored_files(project, roots):
-    """取得 Git 忽略且未跟踪的文件，目录内如有其他文件则整组保留。"""
+def unignored_samples_by_root(project, roots):
+    """反向检查 Git 跟踪或未忽略文件：正常全忽略目录返回空，避免把数万个忽略文件全量读入内存。"""
     root = subprocess.check_output(
         ["git", "-C", str(project), "rev-parse", "--show-toplevel"], text=True
     ).rstrip("\n")
     if Path(root).resolve() != project.resolve():
         raise ValueError(f"项目路径必须是 Git 工作树根目录：{project}")
-    names = subprocess.check_output([
-        "git", "-C", str(project), "ls-files", "-z", "--others",
-        "--ignored", "--exclude-standard", "--", *roots,
-    ])
-    return {os.fsdecode(name) for name in names.split(b"\0") if name}
+    protected = {}
+    for flags in (("--cached",), ("--others", "--exclude-standard")):
+        names = subprocess.check_output([
+            "git", "-C", str(project), "ls-files", "-z", *flags, "--", *roots,
+        ])
+        for raw_name in names.split(b"\0"):
+            if not raw_name:
+                continue
+            rel = os.fsdecode(raw_name)
+            for candidate in roots:
+                prefix = candidate.rstrip("/") + "/"
+                if rel == candidate or rel.startswith(prefix):
+                    protected.setdefault(candidate, rel)
+    return protected
 
 
-def tree_state(project, relative, ignored, snapshot=True):
-    """记录整组目录的身份和时间，确认后复核，避免拆散构建输出。
-
-    返回 (entries, size_bytes, newest_mtime_ns, reason)。
-    当目录不可清理时 entries 为 None，reason 说明跳过原因。
-    """
+def tree_state(project, relative, protected_sample, snapshot=True):
+    """流式统计目录大小与最新时间，并用 blake2b 摘要替代全量文件字典复核，降低内存与 IO。"""
     root = project / relative
     if any(path.is_symlink() for path in (root, *root.parents)):
         return None, 0, 0, "路径包含符号链接"
     if not root.is_dir():
         return None, 0, 0, "目录不存在"
-    entries = {}
+    if protected_sample is not None:
+        return None, 0, 0, f"含未被 Git 忽略的文件（如 {protected_sample}）"
+    digest = hashlib.blake2b(digest_size=32) if snapshot else None
     pending = [root]
     size_bytes = 0
     file_count = 0
     newest_mtime_ns = 0
-    unignored_sample = None
     try:
+        root_info = root.lstat()
+        if digest is not None:
+            digest.update(f"D:{root_info.st_dev}:{root_info.st_ino}:{root_info.st_mode}:{root_info.st_mtime_ns}\0".encode())
         while pending:
-            path = pending.pop()
-            info = path.lstat()
-            if stat.S_ISDIR(info.st_mode):
-                pending.extend(path.iterdir())
-            elif stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
-                if ignored is not None and str(path.relative_to(project)) not in ignored:
-                    if unignored_sample is None:
-                        unignored_sample = str(path.relative_to(project))
-                file_count += 1
-                if stat.S_ISREG(info.st_mode):
-                    size_bytes += info.st_size
-                if info.st_mtime_ns > newest_mtime_ns:
-                    newest_mtime_ns = info.st_mtime_ns
-            else:
-                return None, size_bytes, newest_mtime_ns, "包含特殊设备/管道文件"
-            if snapshot:
-                entries[path] = (info.st_dev, info.st_ino, info.st_mode, info.st_size,
-                             info.st_mtime_ns, info.st_ctime_ns)
+            current = pending.pop()
+            with os.scandir(current) as it:
+                entries = sorted(it, key=lambda e: e.name) if digest is not None else list(it)
+            for entry in entries:
+                info = entry.stat(follow_symlinks=False)
+                mode = info.st_mode
+                if stat.S_ISDIR(mode):
+                    pending.append(Path(entry.path))
+                elif stat.S_ISREG(mode) or stat.S_ISLNK(mode):
+                    file_count += 1
+                    if stat.S_ISREG(mode):
+                        size_bytes += info.st_size
+                    if info.st_mtime_ns > newest_mtime_ns:
+                        newest_mtime_ns = info.st_mtime_ns
+                else:
+                    return None, size_bytes, newest_mtime_ns, "包含特殊设备/管道文件"
+                if digest is not None:
+                    rel_path = os.path.relpath(entry.path, root)
+                    digest.update(
+                        f"{rel_path}:{info.st_dev}:{info.st_ino}:{mode}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}\0".encode()
+                    )
     except (FileNotFoundError, NotADirectoryError):
         return None, 0, 0, "扫描期间目录发生变化"
     if file_count == 0:
         return None, 0, 0, "目录为空"
-    if unignored_sample is not None:
-        return None, size_bytes, newest_mtime_ns, f"含未被 Git 忽略的文件（如 {unignored_sample}）"
-    return entries, size_bytes, newest_mtime_ns, None
+    return (digest.digest() if digest is not None else True), size_bytes, newest_mtime_ns, None
+
+
+def running_process_warning(scope):
+    patterns = {
+        "codex": ("Codex", "Codex"),
+        "opencode": ("opencode", "OpenCode"),
+        "android": ("GradleDaemon", "Gradle 守护进程"),
+        "harmony": ("hvigor", "Hvigor 构建进程"),
+    }
+    target = patterns.get(scope)
+    if not target:
+        return None
+    pattern, label = target
+    result = subprocess.run(["/usr/bin/pgrep", "-f", pattern], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if result.returncode == 0:
+        return f"检测到 {label} 正在运行，建议先退出后再清理。"
+    return None
 
 
 def cache_candidates(project, roots, days, require_git, snapshot=True):
     existing = [root for root in roots if safe_is_dir(project / root)]
     if not existing:
         return {}, []
-    ignored = ignored_files(project, existing) if require_git else None
+    protected = unignored_samples_by_root(project, existing) if require_git else {}
     now_ns = time.time_ns()
     cutoff = now_ns - days * 86400 * 10**9 if days > 0 else None
     candidates = {}
     skipped = []
     for relative in existing:
-        state, size_bytes, newest_mtime_ns, reason = tree_state(project, relative, ignored, snapshot)
+        state, size_bytes, newest_mtime_ns, reason = tree_state(project, relative, protected.get(relative), snapshot)
         if state is None:
             if reason != "目录为空":
                 skipped.append((relative, size_bytes, reason))
@@ -337,6 +373,8 @@ def main():
     print(f"共 {len(plan)} 组，文件大小约 {format_size(total_bytes)}。")
     if args.preview:
         return
+    if warning := running_process_warning(args.cache):
+        print(f"提示：{warning}")
     if agent_cache:
         print("请完全退出对应的 Agent 工具及其后台进程。下次启动可能需要重新生成或下载缓存。")
     else:
@@ -361,10 +399,10 @@ def main():
         roots = [relative for candidate, relative in plan if candidate == name]
         if not roots:
             continue
-        ignored = None if agent_cache else ignored_files(project, roots)
+        protected = {} if agent_cache else unignored_samples_by_root(project, roots)
         for relative in roots:
             source = project / relative
-            current_state, _, _, _ = tree_state(project, relative, ignored)
+            current_state, _, _, _ = tree_state(project, relative, protected.get(relative))
             if current_state != plan[(name, relative)]:
                 print(f"扫描后有变化，跳过 {name}/{relative}")
                 continue
