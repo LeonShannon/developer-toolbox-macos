@@ -57,7 +57,6 @@ if [[ "$build_mode" == release && "$choice" == 1 ]]; then profile=Release; fi
 product=$(toolbox_require "Harmony${profile}Product")
 module=$(toolbox_require HarmonyModule)
 hap=$(toolbox_require "Harmony${profile}Hap")
-# 全程非驻留独立进程：关闭仅服务于守护进程的跨次内存缓存与构建分析，按模式区分 Node 堆上限。
 hvigor_args=(
   assembleHap
   --mode module
@@ -65,13 +64,24 @@ hvigor_args=(
   -p "buildMode=$build_mode"
   -p "module=$module"
   --analyze=false
-  --no-daemon
-  -c properties.hvigor.enableMemoryCache=false
-  -c properties.hvigor.pool.cache.capacity=0
 )
 if [[ "$build_mode" == release ]]; then
+  # Release 低频重构建：使用非驻留独立进程并关闭跨次内存缓存，打包结束立即释放峰值内存。
+  hvigor_args+=(
+    --no-daemon
+    -c properties.hvigor.enableMemoryCache=false
+    -c properties.hvigor.pool.cache.capacity=0
+  )
   node_options="${HARMONY_RELEASE_NODE_OPTIONS:---max-old-space-size=6144}"
 else
+  # Debug 高频构建：工具箱托管时启用守护进程与内存缓存以提速，空闲后由工具箱定时回收；独立执行时仍保持非驻留。
+  if [[ "${TOOLBOX_MANAGED_REAPER:-0}" != "1" ]]; then
+    hvigor_args+=(
+      --no-daemon
+      -c properties.hvigor.enableMemoryCache=false
+      -c properties.hvigor.pool.cache.capacity=0
+    )
+  fi
   node_options="${HARMONY_DEBUG_NODE_OPTIONS:---max-old-space-size=4096}"
 fi
 NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }$node_options" \

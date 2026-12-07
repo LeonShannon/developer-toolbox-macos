@@ -22,7 +22,11 @@ cd "$project"
 if [[ "${1:-}" == --rebuild-channel ]]; then
   channel_task=$(toolbox_require AndroidChannelTask)
   echo "Android 渠道重打包：当前分支 $(git branch --show-current)"
-  exec ./gradlew "$channel_task" --no-configuration-cache
+  if [[ "${TOOLBOX_MANAGED_REAPER:-0}" == "1" ]]; then
+    exec ./gradlew "$channel_task" --no-configuration-cache
+  else
+    exec ./gradlew "$channel_task" --no-configuration-cache --no-daemon
+  fi
 fi
 echo "Android ${build_mode}：当前分支 $(git branch --show-current)"
 if [ "$#" -gt 0 ]; then
@@ -81,13 +85,24 @@ if [[ "$build_mode" == release ]]; then profile=Release; fi
 task=$(toolbox_require "Android${profile}Task")
 metadata=$(toolbox_require "Android${profile}Metadata")
 if [[ "$build_mode" == release ]]; then
-  release_jvmargs="${ANDROID_RELEASE_JVMARGS:--Xmx4g -Dfile.encoding=UTF-8}"
-  ./gradlew "$task" --no-daemon "-Dorg.gradle.jvmargs=$release_jvmargs"
+  if [[ -n "${ANDROID_RELEASE_JVMARGS:-}" ]]; then
+    # 显式指定自定义堆参数时使用独立非驻留进程，避免派生第二个常驻 Daemon。
+    ./gradlew "$task" --no-daemon "-Dorg.gradle.jvmargs=$ANDROID_RELEASE_JVMARGS"
+  elif [[ "${TOOLBOX_MANAGED_REAPER:-0}" == "1" ]]; then
+    # 由工具箱托管时复用项目 gradle.properties 调优参数与热态 Daemon 提速，打包结束 3 分钟后自动回收。
+    ./gradlew "$task"
+  else
+    ./gradlew "$task" --no-daemon
+  fi
 else
   ./gradlew "$task"
 fi
 metadata="$project/$metadata"
-apk=$(python3 -c 'import json,os,sys; p=sys.argv[1]; d=json.load(open(p)); e=d["elements"]; assert len(e)==1, "APK 数量不是一个，请检查构建产物"; print(os.path.join(os.path.dirname(p),e[0]["outputFile"]))' "$metadata")
+[ -f "$metadata" ] || { echo "找不到构建元数据：$metadata"; exit 1; }
+apk_count=$(/usr/bin/plutil -extract elements raw -o - "$metadata" 2>/dev/null || echo 0)
+[ "$apk_count" = "1" ] || { echo "APK 数量不是一个（实际：$apk_count），请检查构建产物"; exit 1; }
+apk_file=$(/usr/bin/plutil -extract elements.0.outputFile raw -o - "$metadata")
+apk="$(dirname -- "$metadata")/$apk_file"
 [ -f "$apk" ] || { echo "找不到 APK：$apk"; exit 1; }
 echo "打包完成：$apk"
 if [[ "$choice" = 1 ]]; then open -R "$apk"; fi

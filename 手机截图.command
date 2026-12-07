@@ -115,6 +115,14 @@ info=$(/usr/bin/sips -g format -g pixelWidth -g pixelHeight "$work/截图.$forma
 
 output="$outdir/$platform-$(date '+%Y%m%d-%H%M%S')-${work##*.}.$format"
 mv -- "$work/截图.$format" "$output" || fail "无法保存截图。"
+# 自动清理超过 24 小时的旧临时截图（始终保留最新一张供保存到桌面使用）。
+typeset -a stale_captures
+stale_captures=("$outdir"/(Android-*.png|鸿蒙-*.jpeg)(Nom.mh+24))
+if (( ${#stale_captures} > 0 )); then
+    for old_capture in "${stale_captures[@]}"; do
+        [[ "$old_capture" != "$output" ]] && rm -f -- "$old_capture" 2>/dev/null || true
+    done
+fi
 print -r -- "已临时保存到 $output"
 if /usr/bin/osascript - "$output" <<'APPLESCRIPT'
 use framework "AppKit"
