@@ -24,8 +24,8 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
 
     // 顶部运行栏
     private let runDevicePicker = DevicePicker(allowsEmptySelection: false, maxWidth: 340)
-    private let runBuildPicker = NSSegmentedControl(labels: ["Debug", "Release"], trackingMode: .selectOne,
-                                                    target: nil, action: nil)
+    private let runBuildPicker = MagneticSegmentedControl(labels: ["Debug", "Release"])
+    private var brandIcon: IconBadge?
     private var refreshButton: ActionButton?
     private var runButton: ActionButton?
     private let runStatus = UI.label("", size: 11, color: .secondaryLabelColor)
@@ -43,21 +43,24 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         onReaped: { [weak self] _, summary in
             guard let self, !self.runner.isRunning else { return }
             self.runStatus.stringValue = summary
+            ToastCenter.shared.show(summary, style: .info)
         },
         onIdleTrim: { [weak self] in self?.runner.trimOutputIfIdle() }
     )
     private var activeBuildContext: (platform: ProjectProfile.Platform, projectPath: String, isRelease: Bool)?
-    private var reapMinutesPicker: NSSegmentedControl?
+    private var reapMinutesPicker: MagneticSegmentedControl?
 
     // 截图与设置控件
     private var screenshotDevicePicker: DevicePicker?
+    private var screenshotRefreshButton: ActionButton?
     private var screenshotCaptureButton: ActionButton?
-    private var loginButton: NSButton?
+    private var loginButton: LiquidToggle?
     private var loginStatusLabel: NSTextField?
     private let frostedBackground = NSVisualEffectView()
     private let backgroundTint = NSBox()
     private let backgroundOpacityKey = "backgroundTintPercent"
     private let backgroundOpacityLabel = UI.note("")
+    private var backgroundOpacitySlider: WakeSlider?
 
     // MARK: - 生命周期
 
@@ -219,7 +222,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         window?.makeKeyAndOrderFront(nil)
         if shouldRefresh && !CommandLine.arguments.contains("--check") && !CommandLine.arguments.contains("--snapshot") {
-            refreshDevices()
+            performDeviceRefresh(showToast: false)
         }
     }
 
@@ -271,8 +274,12 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         sidebarScroll.autohidesScrollers = true
         sidebarScroll.translatesAutoresizingMaskIntoConstraints = false
 
+        let brandBadge = IconBadge(symbol: "wrench.and.screwdriver.fill", tint: UI.workbenchAccent, size: 26, solid: true) { [weak self] in
+            self?.performDeviceRefresh(showToast: true)
+        }
+        brandIcon = brandBadge
         let brand = UI.hstack([
-            IconBadge(symbol: "wrench.and.screwdriver.fill", tint: UI.workbenchAccent, size: 26, solid: true),
+            brandBadge,
             UI.label(L("开发工具箱", "Developer Toolbox"), size: 14, weight: .semibold),
         ], spacing: 8)
         brand.translatesAutoresizingMaskIntoConstraints = false
@@ -303,6 +310,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             columnView.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(columnView)
         }
+        ToastCenter.shared.attach(to: root)
         NSLayoutConstraint.activate([
             rail.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 8),
             rail.topAnchor.constraint(equalTo: root.topAnchor, constant: 6),
@@ -348,7 +356,6 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     private func makeRunBar() -> NSStackView {
         runDevicePicker.onChange = { [weak self] _ in self?.updateRunButton() }
         runBuildPicker.selectedSegment = 0
-        runBuildPicker.segmentStyle = .rounded
         runBuildPicker.selectedSegmentBezelColor = UI.workbenchAccent
         runStatus.isSelectable = false
         runBuildPicker.setAccessibilityLabel("运行包型")
@@ -670,6 +677,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         let refresh = ActionButton("刷新设备", symbol: "arrow.clockwise", style: .icon) { [weak self] in
             self?.refreshDevices()
         }
+        screenshotRefreshButton = refresh
         let capture = ActionButton("截取屏幕", symbol: "camera.fill", style: .prominent) { [weak self] in
             guard let self, let device = picker.selectedDevice else { return }
             self.run(.screenshot, [device.platform.rawValue, device.serial])
@@ -717,16 +725,13 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             self?.run(.cleanup, ["--preview", "--cache", "all"], name: L("预览日常清理", "Daily Cleanup Preview"))
         }
         card.addFullWidth(UI.hstack([heading, UI.spacer(), previewAll], spacing: 10))
-        card.addFullWidth(UI.note(L("点击下方任意「开始清理」后，需在输出框核对目录并输入 CLEAN 才会移至废纸篓。", "After clicking Clean below, review listed paths and type CLEAN to move items to Trash.")))
+        card.addFullWidth(UI.note(L("点击下方任意「开始清理」后，需在输出框核对目录并向右滑动滑块确认才会移至废纸篓。", "After clicking Clean below, review listed paths and slide to confirm moving items to Trash.")))
         return card
     }
 
     private func makeCleanupCard() -> Card {
         let card = Card()
-        let picker = NSSegmentedControl(labels: [L("全部", "All"), L("超过 7 天", "> 7 Days"), L("超过 21 天", "> 21 Days")], trackingMode: .selectOne,
-                                        target: nil, action: nil)
-        picker.selectedSegment = 2
-        picker.segmentStyle = .rounded
+        let picker = MagneticSegmentedControl(labels: [L("全部", "All"), L("超过 7 天", "> 7 Days"), L("超过 21 天", "> 21 Days")], selected: 2)
         picker.selectedSegmentBezelColor = UI.workbenchAccent
         picker.setAccessibilityLabel("清理时间范围")
         card.addFullWidth(UI.cardHeader(symbol: "trash", title: L("项目构建目录", "Project Build Directories"), detail: L("按时间范围预览可清理的构建目录。", "Preview reclaimable build directories filtered by age.")))
@@ -734,7 +739,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             ["--days", String([0, 7, 21][max(0, min(picker.selectedSegment, 2))])]
         }
         card.addFullWidth(UI.hstack([UI.note("时间范围"), picker, UI.spacer(), actions]))
-        card.addFullWidth(UI.note("开始清理后，在下方核对目录并输入 CLEAN 确认。"))
+        card.addFullWidth(UI.note(L("开始清理后，在下方核对目录并向右滑动滑块确认。", "After clicking Clean, review listed paths below and slide to confirm.")))
         return card
     }
 
@@ -811,7 +816,9 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         let card = Card()
         card.addFullWidth(UI.cardHeader(symbol: "power",
                                         title: "启动项", detail: "登录 macOS 时自动在菜单栏启动开发工具箱。"))
-        let login = NSButton(checkboxWithTitle: "登录时启动", target: self, action: #selector(toggleLogin))
+        let login = LiquidToggle(title: "登录时启动") { [weak self] _ in
+            self?.toggleLogin()
+        }
         login.bezelColor = UI.workbenchAccent
         loginButton = login
         let status = UI.note("")
@@ -889,8 +896,11 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
                 try ProjectStore.upsertAndSelect(detected)
                 if detected.platform == .harmony { ModuleVisibility.showHarmony = true }
                 self.rebuildPage(.build)
-                self.showAlert(L("已添加并切换项目", "Project Added"),
-                               "\(detected.name) (\(detected.packageName.isEmpty ? detected.path : detected.packageName))")
+                ToastCenter.shared.show(
+                    L("已添加并切换项目", "Project Added"),
+                    detail: "\(detected.name) (\(detected.packageName.isEmpty ? detected.path : detected.packageName))",
+                    style: .success
+                )
             } catch {
                 self.showAlert(L("保存项目配置失败", "Failed to Save Project"), error.localizedDescription)
             }
@@ -918,79 +928,85 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
                                         title: L("偏好设置", "Preferences"),
                                         detail: L("调整窗口外观、界面语言（重启后生效）和平台模块。", "Adjust the window appearance, interface language (relaunch to apply), and platform modules.")))
         let opacityTitle = L("磨砂底色不透明度", "Frosted background opacity")
-        let opacity = NSSlider(value: UserDefaults.standard.double(forKey: backgroundOpacityKey),
-                               minValue: 0, maxValue: 100, target: self, action: #selector(changeBackgroundOpacity(_:)))
-        opacity.isContinuous = true
+        let initialOpacity = UserDefaults.standard.double(forKey: backgroundOpacityKey)
+        let opacity = WakeSlider(value: initialOpacity, minValue: 0, maxValue: 100) { [weak self] value in
+            self?.applyBackgroundOpacity(value)
+            UserDefaults.standard.set(value.rounded(), forKey: self?.backgroundOpacityKey ?? "backgroundTintPercent")
+        }
         opacity.setAccessibilityLabel(opacityTitle)
         opacity.widthAnchor.constraint(equalToConstant: 150).isActive = true
+        backgroundOpacitySlider = opacity
         backgroundOpacityLabel.widthAnchor.constraint(equalToConstant: 38).isActive = true
         backgroundOpacityLabel.alignment = .right
-        applyBackgroundOpacity(opacity)
+        applyBackgroundOpacity(initialOpacity)
         card.addFullWidth(UI.hstack([UI.note(opacityTitle), UI.spacer(), opacity, backgroundOpacityLabel], spacing: 10))
-        let langPicker = NSSegmentedControl(labels: [L("跟随系统", "System"), "简体中文", "English"],
-                                            trackingMode: .selectOne, target: self, action: #selector(languageChanged(_:)))
-        langPicker.segmentStyle = .rounded
+
+        let langPicker = MagneticSegmentedControl(
+            labels: [L("跟随系统", "System"), "简体中文", "English"],
+            selected: AppLanguage.allCases.firstIndex(of: AppLanguage.preference) ?? 0
+        ) { index in
+            guard AppLanguage.allCases.indices.contains(index) else { return }
+            AppLanguage.preference = AppLanguage.allCases[index]
+            ToastCenter.shared.show(
+                L("界面语言已更新", "Language updated"),
+                detail: L("重启应用后生效", "Relaunch to apply changes"),
+                style: .info
+            )
+        }
         langPicker.selectedSegmentBezelColor = UI.workbenchAccent
-        langPicker.selectedSegment = AppLanguage.allCases.firstIndex(of: AppLanguage.preference) ?? 0
         card.addFullWidth(UI.hstack([UI.note(L("界面语言", "Language")), UI.spacer(), langPicker], spacing: 10))
-        let harmonyToggle = NSButton(checkboxWithTitle: L("显示鸿蒙构建与缓存模块", "Show HarmonyOS build & cache tools"),
-                                     target: self, action: #selector(toggleHarmonyModule(_:)))
-        harmonyToggle.state = ModuleVisibility.showHarmony ? .on : .off
+
+        let harmonyToggle = LiquidToggle(
+            title: L("显示鸿蒙构建与缓存模块", "Show HarmonyOS build & cache tools"),
+            isOn: ModuleVisibility.showHarmony
+        ) { [weak self] isOn in
+            ModuleVisibility.showHarmony = isOn
+            self?.rebuildPage(.build)
+            self?.rebuildPage(.cacheCleanup)
+            self?.wirelessController.refreshPlatformVisibility()
+            ToastCenter.shared.show(
+                isOn ? L("已显示鸿蒙模块", "HarmonyOS tools shown") : L("已隐藏鸿蒙模块", "HarmonyOS tools hidden"),
+                style: .info
+            )
+        }
         harmonyToggle.bezelColor = UI.workbenchAccent
         card.addFullWidth(harmonyToggle)
         card.addFullWidth(UI.separator())
-        let autoReapToggle = NSButton(checkboxWithTitle: L("打包空闲后自动回收构建进程（Release 3 分钟）", "Auto-stop idle build daemons (3m after Release)"),
-                                      target: self, action: #selector(toggleAutoReap(_:)))
-        autoReapToggle.state = BuildReaper.isEnabled ? .on : .off
+
+        let autoReapToggle = LiquidToggle(
+            title: L("打包空闲后自动回收构建进程（Release 3 分钟）", "Auto-stop idle build daemons (3m after Release)"),
+            isOn: BuildReaper.isEnabled
+        ) { [weak self] enabled in
+            BuildReaper.isEnabled = enabled
+            self?.reapMinutesPicker?.isEnabled = enabled
+            if !enabled { self?.buildReaper.cancelAll() }
+            ToastCenter.shared.show(
+                enabled ? L("已开启自动回收构建进程", "Auto-reap enabled") : L("已关闭自动回收构建进程", "Auto-reap disabled"),
+                style: .info
+            )
+        }
         autoReapToggle.bezelColor = UI.workbenchAccent
         card.addFullWidth(autoReapToggle)
+
         let minuteLabels = BuildReaper.debugMinuteOptions.map { L("\($0) 分钟", "\($0)m") }
-        let minutesPicker = NSSegmentedControl(labels: minuteLabels, trackingMode: .selectOne,
-                                               target: self, action: #selector(debugReapMinutesChanged(_:)))
-        minutesPicker.segmentStyle = .rounded
+        let minutesPicker = MagneticSegmentedControl(
+            labels: minuteLabels,
+            selected: BuildReaper.debugMinuteOptions.firstIndex(of: BuildReaper.debugIdleMinutes) ?? 1
+        ) { index in
+            guard BuildReaper.debugMinuteOptions.indices.contains(index) else { return }
+            BuildReaper.debugIdleMinutes = BuildReaper.debugMinuteOptions[index]
+        }
         minutesPicker.selectedSegmentBezelColor = UI.workbenchAccent
-        minutesPicker.selectedSegment = BuildReaper.debugMinuteOptions.firstIndex(of: BuildReaper.debugIdleMinutes) ?? 1
         minutesPicker.isEnabled = BuildReaper.isEnabled
         reapMinutesPicker = minutesPicker
         card.addFullWidth(UI.hstack([UI.note(L("Debug 空闲回收延迟", "Debug idle reap delay")), UI.spacer(), minutesPicker], spacing: 10))
         return card
     }
 
-    @objc private func languageChanged(_ sender: NSSegmentedControl) {
-        let index = sender.selectedSegment
-        guard AppLanguage.allCases.indices.contains(index) else { return }
-        AppLanguage.preference = AppLanguage.allCases[index]
-    }
-
-    private func applyBackgroundOpacity(_ slider: NSSlider) {
-        let percent = slider.doubleValue.rounded()
+    private func applyBackgroundOpacity(_ rawValue: Double) {
+        let percent = rawValue.rounded()
         backgroundTint.alphaValue = CGFloat(percent / 100)
         backgroundOpacityLabel.stringValue = "\(Int(percent))%"
-    }
-
-    @objc private func changeBackgroundOpacity(_ sender: NSSlider) {
-        applyBackgroundOpacity(sender)
-        UserDefaults.standard.set(sender.doubleValue.rounded(), forKey: backgroundOpacityKey)
-    }
-
-    @objc private func toggleHarmonyModule(_ sender: NSButton) {
-        ModuleVisibility.showHarmony = (sender.state == .on)
-        rebuildPage(.build)
-        rebuildPage(.cacheCleanup)
-        wirelessController.refreshPlatformVisibility()
-    }
-
-    @objc private func toggleAutoReap(_ sender: NSButton) {
-        let enabled = sender.state == .on
-        BuildReaper.isEnabled = enabled
-        reapMinutesPicker?.isEnabled = enabled
-        if !enabled { buildReaper.cancelAll() }
-    }
-
-    @objc private func debugReapMinutesChanged(_ sender: NSSegmentedControl) {
-        let index = sender.selectedSegment
-        guard BuildReaper.debugMinuteOptions.indices.contains(index) else { return }
-        BuildReaper.debugIdleMinutes = BuildReaper.debugMinuteOptions[index]
     }
 
     private func run(_ tool: Tool, _ arguments: [String], name: String? = nil) {
@@ -1016,9 +1032,16 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     }
 
     @objc private func refreshDevices() {
+        performDeviceRefresh(showToast: true)
+    }
+
+    private func performDeviceRefresh(showToast: Bool) {
         guard !isRefreshingDevices else { return }
         isRefreshingDevices = true
         refreshButton?.isEnabled = false
+        refreshButton?.setRefreshing(true)
+        screenshotRefreshButton?.isEnabled = false
+        screenshotRefreshButton?.setRefreshing(true)
         screenshotCaptureButton?.isEnabled = false
         updateRunButton()
 
@@ -1032,7 +1055,19 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             DispatchQueue.main.async {
                 self.isRefreshingDevices = false
                 self.refreshButton?.isEnabled = true
+                self.refreshButton?.setRefreshing(false)
+                self.screenshotRefreshButton?.isEnabled = true
+                self.screenshotRefreshButton?.setRefreshing(false)
+                self.brandIcon?.endRefreshing()
                 self.setDevices(result)
+                if showToast {
+                    let count = result?.count ?? 0
+                    ToastCenter.shared.show(
+                        L("设备列表已刷新", "Devices refreshed"),
+                        detail: L("共发现 \(count) 台已授权设备", "Found \(count) authorized device(s)"),
+                        style: result == nil ? .warning : .success
+                    )
+                }
             }
         }
     }
@@ -1169,10 +1204,20 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             exit(1)
         }
 
-        let opacity = NSSlider(value: 0, minValue: 0, maxValue: 100, target: nil, action: nil)
+        selectPage(.settings)
+        window?.contentView?.layoutSubtreeIfNeeded()
+        if let slider = backgroundOpacitySlider, let contentView = window?.contentView {
+            let sliderCenter = slider.convert(NSPoint(x: slider.bounds.midX, y: slider.bounds.midY), to: contentView)
+            guard contentView.hitTest(sliderCenter) === slider else {
+                print("磨砂底色不透明度滑块命中测试自检失败")
+                exit(1)
+            }
+        }
+
+        let opacity = WakeSlider(value: 0, minValue: 0, maxValue: 100)
         for percent in [0, 50, 100] {
-            opacity.integerValue = percent
-            applyBackgroundOpacity(opacity)
+            opacity.doubleValue = Double(percent)
+            applyBackgroundOpacity(opacity.doubleValue)
             guard backgroundTint.alphaValue == CGFloat(percent) / 100,
                   frostedBackground.alphaValue == 1,
                   backgroundOpacityLabel.stringValue == "\(percent)%" else {
@@ -1181,7 +1226,22 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             }
         }
         opacity.doubleValue = UserDefaults.standard.double(forKey: backgroundOpacityKey)
-        applyBackgroundOpacity(opacity)
+        applyBackgroundOpacity(opacity.doubleValue)
+
+        // 交互组件自检
+        let slideConfirm = SlideToConfirmView()
+        var didConfirmSlide = false
+        slideConfirm.onConfirm = { didConfirmSlide = true }
+        slideConfirm.confirmForSelfTest()
+        guard slideConfirm.isConfirmed, didConfirmSlide else {
+            print("SlideToConfirm 自检失败")
+            exit(1)
+        }
+        slideConfirm.reset()
+        guard !slideConfirm.isConfirmed else {
+            print("SlideToConfirm 重置自检失败")
+            exit(1)
+        }
 
         selectPage(.build)
         window?.contentView?.layoutSubtreeIfNeeded()

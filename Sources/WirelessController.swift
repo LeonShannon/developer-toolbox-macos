@@ -365,11 +365,8 @@ final class WirelessController: NSObject {
     private let discoveredList = UI.vstack([], spacing: 10)
     private let connectedList = UI.vstack([], spacing: 10)
     private let savedList = UI.vstack([], spacing: 10)
-    private let manualPlatformPicker = NSSegmentedControl(
-        labels: ["Android", L("鸿蒙", "HarmonyOS")],
-        trackingMode: .selectOne,
-        target: nil,
-        action: nil
+    private let manualPlatformPicker = MagneticSegmentedControl(
+        labels: ["Android", L("鸿蒙", "HarmonyOS")]
     )
     private let manualEndpointField = NSTextField()
     private var manualConnectButton: ActionButton?
@@ -484,10 +481,8 @@ final class WirelessController: NSObject {
         card.addFullWidth(UI.separator())
 
         manualPlatformPicker.selectedSegment = 0
-        manualPlatformPicker.segmentStyle = .rounded
         manualPlatformPicker.selectedSegmentBezelColor = UI.workbenchAccent
-        manualPlatformPicker.target = self
-        manualPlatformPicker.action = #selector(manualPlatformChanged)
+        manualPlatformPicker.onChange = { [weak self] _ in self?.manualPlatformChanged() }
         manualPlatformPicker.isHidden = !ModuleVisibility.showHarmony
 
         manualEndpointField.placeholderString = "192.168.1.x:5555"
