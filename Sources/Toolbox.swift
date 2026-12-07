@@ -38,6 +38,16 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         onDevicesMutated: { [weak self] in self?.refreshDevices() },
         onAlert: { [weak self] title, detail in self?.showAlert(title, detail) }
     )
+    private lazy var buildReaper = BuildReaper(
+        isToolboxBusy: { [weak self] in self?.runner.isRunning ?? false },
+        onReaped: { [weak self] _, summary in
+            guard let self, !self.runner.isRunning else { return }
+            self.runStatus.stringValue = summary
+        },
+        onIdleTrim: { [weak self] in self?.runner.trimOutputIfIdle() }
+    )
+    private var activeBuildContext: (platform: ProjectProfile.Platform, projectPath: String, isRelease: Bool)?
+    private var reapMinutesPicker: NSSegmentedControl?
 
     // 截图与设置控件
     private var screenshotDevicePicker: DevicePicker?
@@ -61,6 +71,15 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         runner.onStateChange = { [weak self] in
             self?.updateRunButton()
             self?.updateRunnerVisibility()
+        }
+        runner.onProcessFinished = { [weak self] _ in
+            guard let self, let context = self.activeBuildContext else { return }
+            self.activeBuildContext = nil
+            self.buildReaper.scheduleAfterBuild(
+                platform: context.platform,
+                projectPath: context.projectPath,
+                isRelease: context.isRelease
+            )
         }
         runner.onAlert = { [weak self] title, detail in self?.showAlert(title, detail) }
 
@@ -92,6 +111,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     func applicationDidBecomeActive(_ notification: Notification) { updateLoginControls() }
 
     func applicationWillTerminate(_ notification: Notification) {
+        buildReaper.cancelAll()
         ToolboxProcesses.shutDown()
     }
 
@@ -918,6 +938,21 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         harmonyToggle.state = ModuleVisibility.showHarmony ? .on : .off
         harmonyToggle.bezelColor = UI.workbenchAccent
         card.addFullWidth(harmonyToggle)
+        card.addFullWidth(UI.separator())
+        let autoReapToggle = NSButton(checkboxWithTitle: L("打包空闲后自动回收构建进程（Release 3 分钟）", "Auto-stop idle build daemons (3m after Release)"),
+                                      target: self, action: #selector(toggleAutoReap(_:)))
+        autoReapToggle.state = BuildReaper.isEnabled ? .on : .off
+        autoReapToggle.bezelColor = UI.workbenchAccent
+        card.addFullWidth(autoReapToggle)
+        let minuteLabels = BuildReaper.debugMinuteOptions.map { L("\($0) 分钟", "\($0)m") }
+        let minutesPicker = NSSegmentedControl(labels: minuteLabels, trackingMode: .selectOne,
+                                               target: self, action: #selector(debugReapMinutesChanged(_:)))
+        minutesPicker.segmentStyle = .rounded
+        minutesPicker.selectedSegmentBezelColor = UI.workbenchAccent
+        minutesPicker.selectedSegment = BuildReaper.debugMinuteOptions.firstIndex(of: BuildReaper.debugIdleMinutes) ?? 1
+        minutesPicker.isEnabled = BuildReaper.isEnabled
+        reapMinutesPicker = minutesPicker
+        card.addFullWidth(UI.hstack([UI.note(L("Debug 空闲回收延迟", "Debug idle reap delay")), UI.spacer(), minutesPicker], spacing: 10))
         return card
     }
 
@@ -945,11 +980,34 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         wirelessController.refreshPlatformVisibility()
     }
 
+    @objc private func toggleAutoReap(_ sender: NSButton) {
+        let enabled = sender.state == .on
+        BuildReaper.isEnabled = enabled
+        reapMinutesPicker?.isEnabled = enabled
+        if !enabled { buildReaper.cancelAll() }
+    }
+
+    @objc private func debugReapMinutesChanged(_ sender: NSSegmentedControl) {
+        let index = sender.selectedSegment
+        guard BuildReaper.debugMinuteOptions.indices.contains(index) else { return }
+        BuildReaper.debugIdleMinutes = BuildReaper.debugMinuteOptions[index]
+    }
+
     private func run(_ tool: Tool, _ arguments: [String], name: String? = nil) {
         let url = scriptURL(tool)
         guard FileManager.default.isExecutableFile(atPath: url.path) else {
             showAlert("无法运行 \(tool.scriptName)", "请确认脚本存在且可执行。\n\(url.path)")
             return
+        }
+        if !runner.isRunning {
+            if tool == .android || tool == .harmony, let projectPath = tool.project {
+                let platform: ProjectProfile.Platform = tool == .android ? .android : .harmony
+                let isRelease = arguments.contains("--release") || arguments.contains("--rebuild-channel")
+                activeBuildContext = (platform, projectPath, isRelease)
+                buildReaper.cancel(platform: platform)
+            } else {
+                activeBuildContext = nil
+            }
         }
         runner.run(url, arguments: arguments, name: name ?? tool.displayName(arguments: arguments),
                    workingDirectory: url.deletingLastPathComponent(),
@@ -1224,6 +1282,26 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
               Device(platform: .android, serial: "192.168.1.105:5555", label: "Pixel").isWireless,
               !Device(platform: .android, serial: "USB123", label: "Pixel").isWireless else {
             print("无线设备解析自检失败")
+            exit(1)
+        }
+
+        // 构建后空闲定时回收器解析校验
+        let gradleIdleStatus = """
+           PID STATUS   INFO
+         12345 IDLE     9.0.0
+        """
+        let gradleBusyStatus = """
+           PID STATUS   INFO
+         12345 IDLE     9.0.0
+         12346 BUSY     9.0.0
+        """
+        guard BuildReaper.delaySeconds(isRelease: true, debugIdleMinutes: 15) == 180,
+              BuildReaper.delaySeconds(isRelease: false, debugIdleMinutes: 15) == 900,
+              BuildReaper.hasIdleGradleDaemon(gradleIdleStatus),
+              !BuildReaper.hasBusyGradleDaemon(gradleIdleStatus),
+              BuildReaper.hasBusyGradleDaemon(gradleBusyStatus),
+              !BuildReaper.hasIdleGradleDaemon("No Gradle daemons are running.") else {
+            print("构建进程回收器自检失败")
             exit(1)
         }
 

@@ -40,7 +40,17 @@ final class ProcessRunner {
     private var lastWorkingDirectory = ""
     private var lastExitCode: Int32?
     private var didFail = false
+    private static let regularAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular),
+        .foregroundColor: NSColor.textColor,
+    ]
+    private static let errorAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold),
+        .foregroundColor: NSColor.systemRed,
+        .backgroundColor: NSColor.systemRed.withAlphaComponent(0.11),
+    ]
     var onStateChange: (() -> Void)?
+    var onProcessFinished: ((Bool) -> Void)?
     var onAlert: ((String, String) -> Void)?
     var onSelfTestCheck: (() -> Void)?
 
@@ -159,6 +169,7 @@ final class ProcessRunner {
         environment["PYTHONUNBUFFERED"] = "1"
         environment["TOOLBOX_CONFIG_PATH"] = ToolboxConfig.activeConfigURL.path
         environment["TOOLBOX_BUGLY_CONFIG_PATH"] = ToolboxConfig.buglyConfigURL.path
+        environment["TOOLBOX_MANAGED_REAPER"] = BuildReaper.isEnabled ? "1" : "0"
         self.packageExtension = packageExtension
         process.environment = environment
         process.executableURL = url
@@ -255,6 +266,7 @@ final class ProcessRunner {
                 self.stopButton.isHidden = true
                 self.activeProcess = nil
                 self.onStateChange?()
+                self.onProcessFinished?(success)
                 self.onSelfTestCheck?()
             }
         }
@@ -309,7 +321,7 @@ final class ProcessRunner {
             }
             let range = appendOutput(line + suffix, isError: isMatchedError, inBatch: true)
             if isMatchedError && firstMatchedRange == nil { firstMatchedRange = range }
-            if isErrorStream && !isMatchedError && !trimmed.isEmpty {
+            if isErrorStream && !isMatchedError && !trimmed.isEmpty && stderrTextRanges.count < 120 {
                 stderrTextRanges.append(range)
             }
         }
@@ -326,13 +338,13 @@ final class ProcessRunner {
         let storage = outputView.textStorage
         let location = storage?.length ?? (outputView.string as NSString).length
         let length = (text as NSString).length
-        let foreground = color ?? (isError ? .systemRed : .textColor)
-        var attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: isError ? .semibold : .regular),
-            .foregroundColor: foreground,
-        ]
-        if isError {
-            attributes[.backgroundColor] = NSColor.systemRed.withAlphaComponent(0.11)
+        let attributes: [NSAttributedString.Key: Any]
+        if color == nil {
+            attributes = isError ? Self.errorAttributes : Self.regularAttributes
+        } else {
+            var custom = isError ? Self.errorAttributes : Self.regularAttributes
+            custom[.foregroundColor] = color
+            attributes = custom
         }
         let follow = !inBatch && isAtEnd
         storage?.append(NSAttributedString(string: text, attributes: attributes))
@@ -340,6 +352,35 @@ final class ProcessRunner {
             if follow { scrollToEnd() } else { latestButton.isHidden = false }
         }
         return NSRange(location: location, length: length)
+    }
+
+    /// 空闲后裁剪超长构建日志以释放 NSTextStorage 内存（保留末尾摘要，失败任务不裁剪以便排错）。
+    func trimOutputIfIdle(keepLines: Int = 200) {
+        guard activeProcess == nil, !didFail, let storage = outputView.textStorage else { return }
+        guard storage.length > 120_000 else { return }
+        let text = storage.string as NSString
+        var remaining = keepLines
+        var cutIndex = text.length
+        while remaining > 0 && cutIndex > 0 {
+            let range = text.range(of: "\n", options: .backwards, range: NSRange(location: 0, length: cutIndex))
+            if range.location == NSNotFound {
+                cutIndex = 0
+                break
+            }
+            cutIndex = range.location
+            remaining -= 1
+        }
+        guard cutIndex > 0 else { return }
+        let notice = NSAttributedString(
+            string: L("…（空闲后已自动裁剪较早构建输出以释放内存）…\n", "… (trimmed older build output while idle to free memory) …\n"),
+            attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ]
+        )
+        storage.beginEditing()
+        storage.replaceCharacters(in: NSRange(location: 0, length: cutIndex + 1), with: notice)
+        storage.endEditing()
     }
 
     private var isAtEnd: Bool {
@@ -362,14 +403,9 @@ final class ProcessRunner {
     private func highlightStderrRanges() {
         guard let storage = outputView.textStorage, !stderrTextRanges.isEmpty else { return }
         let totalLength = storage.length
-        let errorAttributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold),
-            .foregroundColor: NSColor.systemRed,
-            .backgroundColor: NSColor.systemRed.withAlphaComponent(0.11),
-        ]
         storage.beginEditing()
         for range in stderrTextRanges where range.location >= 0 && NSMaxRange(range) <= totalLength {
-            storage.addAttributes(errorAttributes, range: range)
+            storage.addAttributes(Self.errorAttributes, range: range)
         }
         storage.endEditing()
     }
