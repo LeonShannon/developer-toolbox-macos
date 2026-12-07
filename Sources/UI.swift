@@ -41,6 +41,9 @@ final class ActionButton: NSButton {
         }
     }
 
+    private var savedImage: NSImage?
+    private var refreshRing: SpinningDotsRing?
+
     override var intrinsicContentSize: NSSize {
         var size = super.intrinsicContentSize
         size.height = max(size.height, 28)
@@ -49,6 +52,28 @@ final class ActionButton: NSButton {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func setRefreshing(_ refreshing: Bool) {
+        if refreshing {
+            if refreshRing == nil {
+                savedImage = image
+                let ring = SpinningDotsRing(dots: 6, size: 14, color: UI.workbenchAccent)
+                addSubview(ring)
+                NSLayoutConstraint.activate([
+                    ring.centerXAnchor.constraint(equalTo: centerXAnchor),
+                    ring.centerYAnchor.constraint(equalTo: centerYAnchor),
+                ])
+                refreshRing = ring
+            }
+            image = nil
+            refreshRing?.isHidden = false
+            refreshRing?.startSpinning()
+        } else {
+            refreshRing?.stopSpinning()
+            refreshRing?.isHidden = true
+            if let savedImage { image = savedImage }
+        }
+    }
 
     @objc private func performAction() { handler() }
 }
@@ -108,22 +133,38 @@ final class BorderedContainer: NSView {
 }
 
 /// 带彩色底的 SF Symbol 图标，`solid` 为实心底白色图标（类似系统设置的侧栏）。
+/// 配置 `onPullRefresh` 后支持 Pull to Refresh 弹性下拉拉伸与 6 点旋转环动画。
 final class IconBadge: NSView {
     private let tint: NSColor
     private let solid: Bool
     private let radius: CGFloat
+    private let icon = NSImageView()
+    private let ring: SpinningDotsRing
+    private let onPullRefresh: (() -> Void)?
+    private var dragStartWindowY: CGFloat = 0
+    private var isDraggingPull = false
+    private var crossedThreshold = false
+    private var isRefreshing = false
+    private var refreshStartTime: TimeInterval = 0
+    private let pullThreshold: CGFloat = 18
     override var wantsUpdateLayer: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { onPullRefresh == nil }
 
-    init(symbol: String, tint: NSColor, size: CGFloat, solid: Bool = false) {
+    init(symbol: String, tint: NSColor, size: CGFloat, solid: Bool = false, onPullRefresh: (() -> Void)? = nil) {
         self.tint = tint
         self.solid = solid
-        radius = size * 0.27
+        self.onPullRefresh = onPullRefresh
+        self.radius = size * 0.27
+        self.ring = SpinningDotsRing(dots: 6, size: max(13, size * 0.56), color: solid ? .white : tint)
         super.init(frame: NSRect(x: 0, y: 0, width: size, height: size))
         wantsLayer = true
-        let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
+        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage()
         icon.symbolConfiguration = .init(pointSize: size * 0.5, weight: .semibold)
         icon.contentTintColor = solid ? .white : tint
         addSubview(icon)
+        addSubview(ring)
+        ring.isHidden = true
+        ring.alphaValue = 0
         icon.translatesAutoresizingMaskIntoConstraints = false
         translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -131,7 +172,12 @@ final class IconBadge: NSView {
             heightAnchor.constraint(equalToConstant: size),
             icon.centerXAnchor.constraint(equalTo: centerXAnchor),
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            ring.centerXAnchor.constraint(equalTo: centerXAnchor),
+            ring.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
+        if onPullRefresh != nil {
+            toolTip = L("下拉图标刷新设备", "Pull down to refresh devices")
+        }
     }
 
     required init?(coder: NSCoder) { nil }
@@ -141,13 +187,131 @@ final class IconBadge: NSView {
         layer?.cornerCurve = .continuous
         layer?.backgroundColor = (solid ? tint : tint.withAlphaComponent(0.14)).cgColor
     }
+
+    func beginRefreshingAnimation() {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        refreshStartTime = ProcessInfo.processInfo.systemUptime
+        icon.alphaValue = 0
+        ring.isHidden = false
+        ring.alphaValue = 1
+        ring.startSpinning()
+    }
+
+    func endRefreshing() {
+        guard isRefreshing else { return }
+        let elapsed = ProcessInfo.processInfo.systemUptime - refreshStartTime
+        let remaining = max(0, 0.75 - elapsed)
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining) { [weak self] in
+            guard let self, self.isRefreshing else { return }
+            self.isRefreshing = false
+            self.ring.stopSpinning()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.2
+                self.ring.animator().alphaValue = 0
+                self.icon.animator().alphaValue = 1
+            } completionHandler: {
+                self.ring.isHidden = true
+            }
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard onPullRefresh != nil, !isRefreshing else {
+            super.mouseDown(with: event)
+            return
+        }
+        isDraggingPull = true
+        crossedThreshold = false
+        dragStartWindowY = event.locationInWindow.y
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isDraggingPull else {
+            super.mouseDragged(with: event)
+            return
+        }
+        let rawPull = max(0, dragStartWindowY - event.locationInWindow.y)
+        let stretched = 28 * (1 - exp(-rawPull / 28))
+        let scaleY = 1 + stretched / max(1, bounds.height)
+        let scaleX = max(0.86, 1 / sqrt(scaleY))
+        let progress = min(1, rawPull / pullThreshold)
+
+        if let layer {
+            let px = bounds.midX - layer.anchorPoint.x * bounds.width
+            let py = bounds.maxY - layer.anchorPoint.y * bounds.height
+            var transform = CATransform3DIdentity
+            transform = CATransform3DTranslate(transform, px, py, 0)
+            transform = CATransform3DScale(transform, scaleX, scaleY, 1)
+            transform = CATransform3DTranslate(transform, -px, -py, 0)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.transform = transform
+            CATransaction.commit()
+        }
+
+        ring.isHidden = progress <= 0.05
+        ring.setPullProgress(progress)
+        icon.alphaValue = max(0, 1 - progress * 1.3)
+
+        if rawPull >= pullThreshold && !crossedThreshold {
+            crossedThreshold = true
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        } else if rawPull < pullThreshold {
+            crossedThreshold = false
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isDraggingPull else {
+            super.mouseUp(with: event)
+            return
+        }
+        isDraggingPull = false
+        springBackTransform()
+        if crossedThreshold {
+            beginRefreshingAnimation()
+            onPullRefresh?()
+        } else {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                self.ring.animator().alphaValue = 0
+                self.icon.animator().alphaValue = 1
+            } completionHandler: {
+                self.ring.isHidden = true
+            }
+        }
+    }
+
+    private func springBackTransform() {
+        guard let layer else { return }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.transform = CATransform3DIdentity
+            CATransaction.commit()
+            return
+        }
+        let spring = CASpringAnimation(keyPath: "transform")
+        spring.fromValue = layer.transform
+        spring.toValue = CATransform3DIdentity
+        spring.mass = 0.8
+        spring.stiffness = 320
+        spring.damping = 19
+        spring.duration = spring.settlingDuration
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.transform = CATransform3DIdentity
+        CATransaction.commit()
+        layer.add(spring, forKey: "pullSpring")
+    }
 }
 
 /// 状态胶囊：空闲 / 运行中 / 成功 / 失败。
 final class StatusPill: NSView {
     enum State { case idle, running, success, warning, failure }
 
-    private let spinner = NSProgressIndicator()
+    private let spinner = SpinningDotsRing(dots: 6, size: 13, color: UI.workbenchAccent)
     private let icon = NSImageView()
     private let label = NSTextField(labelWithString: "")
     private var displayedState: State?
@@ -159,9 +323,6 @@ final class StatusPill: NSView {
     init() {
         super.init(frame: .zero)
         wantsLayer = true
-        spinner.style = .spinning
-        spinner.controlSize = .small
-        spinner.isDisplayedWhenStopped = false
         icon.symbolConfiguration = .init(pointSize: 11, weight: .bold)
         label.font = .systemFont(ofSize: 12, weight: .medium)
         label.lineBreakMode = .byTruncatingTail
@@ -175,8 +336,6 @@ final class StatusPill: NSView {
             row.trailingAnchor.constraint(equalTo: trailingAnchor),
             row.topAnchor.constraint(equalTo: topAnchor),
             row.bottomAnchor.constraint(equalTo: bottomAnchor),
-            spinner.widthAnchor.constraint(equalToConstant: 14),
-            spinner.heightAnchor.constraint(equalToConstant: 14),
         ])
         set(.idle, L("空闲", "Idle"))
     }
@@ -195,7 +354,7 @@ final class StatusPill: NSView {
         case .warning: tint = .systemOrange; symbol = "exclamationmark.triangle.fill"
         case .failure: tint = .systemRed; symbol = "xmark.circle.fill"
         }
-        if state == .running { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
+        if state == .running { spinner.startSpinning() } else { spinner.stopSpinning() }
         spinner.isHidden = state != .running
         icon.isHidden = symbol == nil
         icon.image = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
