@@ -397,10 +397,32 @@ final class SlideToConfirmView: NSView {
 
     override var wantsUpdateLayer: Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
+    override var acceptsFirstResponder: Bool { !isConfirmed }
+    override var canBecomeKeyView: Bool { !isConfirmed }
+    override var focusRingMaskBounds: NSRect { bounds }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard !isHidden, alphaValue > 0.01 else { return nil }
         return bounds.contains(convert(point, from: superview)) ? self : nil
+    }
+
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: bounds, xRadius: trackHeight / 2, yRadius: trackHeight / 2).fill()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard !isConfirmed else { super.keyDown(with: event); return }
+        if event.keyCode == 49 || event.keyCode == 36 || event.keyCode == 76 {
+            completeSlide()
+        } else {
+            super.keyDown(with: event)
+        }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard !isConfirmed else { return false }
+        completeSlide()
+        return true
     }
 
     init(
@@ -616,6 +638,7 @@ final class WakeSlider: NSView {
                 doubleValue = clamped
                 return
             }
+            setAccessibilityValue("\(Int(doubleValue.rounded()))%")
             layoutFill(animated: false)
         }
     }
@@ -630,10 +653,50 @@ final class WakeSlider: NSView {
 
     override var wantsUpdateLayer: Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
+    override var acceptsFirstResponder: Bool { true }
+    override var canBecomeKeyView: Bool { true }
+    override var focusRingMaskBounds: NSRect { bounds }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard !isHidden, alphaValue > 0.01 else { return nil }
         return bounds.contains(convert(point, from: superview)) ? self : nil
+    }
+
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let step: Double = event.modifierFlags.contains(.option) ? 1 : 5
+        switch event.keyCode {
+        case 123, 125:
+            adjustValue(by: -step)
+        case 124, 126:
+            adjustValue(by: step)
+        case 115:
+            doubleValue = minValue
+            onChange?(doubleValue)
+        case 119:
+            doubleValue = maxValue
+            onChange?(doubleValue)
+        default:
+            super.keyDown(with: event)
+        }
+    }
+
+    override func accessibilityPerformIncrement() -> Bool {
+        adjustValue(by: 5)
+        return true
+    }
+
+    override func accessibilityPerformDecrement() -> Bool {
+        adjustValue(by: -5)
+        return true
+    }
+
+    private func adjustValue(by delta: Double) {
+        doubleValue = max(minValue, min(maxValue, doubleValue + delta))
+        onChange?(doubleValue)
     }
 
     init(value: Double, minValue: Double = 0, maxValue: Double = 100, onChange: ((Double) -> Void)? = nil) {
@@ -645,6 +708,8 @@ final class WakeSlider: NSView {
         wantsLayer = true
         translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([heightAnchor.constraint(equalToConstant: 26)])
+        setAccessibilityRole(.slider)
+        setAccessibilityValue("\(Int(doubleValue.rounded()))%")
         configureSublayers()
         ensureLayersAttached()
     }
@@ -740,7 +805,10 @@ final class WakeSlider: NSView {
     }
 
     private func updateColors() {
-        trackLayer.backgroundColor = NSColor.labelColor.withAlphaComponent(0.12).cgColor
+        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        trackLayer.backgroundColor = NSColor.labelColor.withAlphaComponent(highContrast ? 0.24 : 0.12).cgColor
+        trackLayer.borderWidth = highContrast ? 1 : 0
+        trackLayer.borderColor = NSColor.separatorColor.withAlphaComponent(0.75).cgColor
         fillLayer.backgroundColor = UI.workbenchAccent.cgColor
     }
 
@@ -800,6 +868,7 @@ final class LiquidToggle: NSView {
     }
     var state: NSControl.StateValue = .off {
         didSet {
+            setAccessibilityValue(state == .on ? 1 : 0)
             if oldValue != state {
                 updateAppearance(animated: window?.isVisible == true)
             }
@@ -812,10 +881,38 @@ final class LiquidToggle: NSView {
 
     override var wantsUpdateLayer: Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
+    override var acceptsFirstResponder: Bool { isEnabled }
+    override var canBecomeKeyView: Bool { isEnabled }
+    override var focusRingMaskBounds: NSRect { bounds }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard !isHidden, alphaValue > 0.01 else { return nil }
         return bounds.contains(convert(point, from: superview)) ? self : nil
+    }
+
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard isEnabled else { super.keyDown(with: event); return }
+        if event.keyCode == 49 || event.keyCode == 36 || event.keyCode == 76 {
+            toggleFromUserInteraction()
+        } else {
+            super.keyDown(with: event)
+        }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled else { return false }
+        toggleFromUserInteraction()
+        return true
+    }
+
+    private func toggleFromUserInteraction() {
+        state = (state == .on) ? .off : .on
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+        onChange?(state == .on)
     }
 
     init(title: String, isOn: Bool = false, onChange: ((Bool) -> Void)? = nil) {
@@ -856,6 +953,7 @@ final class LiquidToggle: NSView {
 
         setAccessibilityRole(.checkBox)
         setAccessibilityLabel(title)
+        setAccessibilityValue(state == .on ? 1 : 0)
         ensureLayersAttached()
         updateAppearance(animated: false)
     }
@@ -905,9 +1003,7 @@ final class LiquidToggle: NSView {
         guard isEnabled else { return }
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) {
-            state = (state == .on) ? .off : .on
-            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
-            onChange?(state == .on)
+            toggleFromUserInteraction()
         } else {
             updateAppearance(animated: true)
         }
@@ -917,7 +1013,10 @@ final class LiquidToggle: NSView {
         ensureLayersAttached()
         let isOn = state == .on
         let accent = bezelColor ?? UI.workbenchAccent
-        let bgColor = isOn ? accent.cgColor : NSColor.labelColor.withAlphaComponent(0.18).cgColor
+        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let bgColor = isOn ? accent.cgColor : NSColor.labelColor.withAlphaComponent(highContrast ? 0.30 : 0.18).cgColor
+        pillLayer.borderWidth = (!isOn && highContrast) ? 1 : 0
+        pillLayer.borderColor = NSColor.separatorColor.withAlphaComponent(0.75).cgColor
         let diameter = pillHeight - thumbInset * 2
         let targetX = isOn ? (pillWidth - thumbInset - diameter) : thumbInset
         let targetFrame = CGRect(x: targetX, y: thumbInset, width: diameter, height: diameter)
@@ -998,7 +1097,7 @@ final class ToastCenter {
         stackView.layer?.zPosition = 1000
         NSLayoutConstraint.activate([
             stackView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -18),
-            stackView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -18),
+            stackView.topAnchor.constraint(equalTo: view.topAnchor, constant: 68),
             stackView.widthAnchor.constraint(lessThanOrEqualToConstant: 340),
         ])
     }
@@ -1009,9 +1108,21 @@ final class ToastCenter {
             self.stackView.layer?.zPosition = 1000
 
             let id = UUID()
-            let card = ToastCardView(title: title, detail: detail, style: style) { [weak self] in
-                self?.dismiss(id: id)
-            }
+            let card = ToastCardView(
+                title: title,
+                detail: detail,
+                style: style,
+                onHoverChange: { [weak self] hovering in
+                    if hovering {
+                        self?.pauseTimer(id: id)
+                    } else {
+                        self?.resumeTimer(id: id, delay: 2.2)
+                    }
+                },
+                onDismiss: { [weak self] in
+                    self?.dismiss(id: id)
+                }
+            )
             card.alphaValue = 0
 
             while self.entries.count >= self.maxVisible, let oldest = self.entries.first {
@@ -1029,7 +1140,7 @@ final class ToastCenter {
             } else {
                 card.layoutSubtreeIfNeeded()
                 let slide = CASpringAnimation(keyPath: "transform.translation.y")
-                slide.fromValue = -14
+                slide.fromValue = 12
                 slide.toValue = 0
                 slide.mass = 0.8
                 slide.stiffness = 340
@@ -1043,6 +1154,20 @@ final class ToastCenter {
                     card.animator().alphaValue = 1
                 }
             }
+        }
+    }
+
+    private func pauseTimer(id: UUID) {
+        guard let idx = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries[idx].timer?.invalidate()
+        entries[idx].timer = nil
+    }
+
+    private func resumeTimer(id: UUID, delay: TimeInterval) {
+        guard let idx = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries[idx].timer?.invalidate()
+        entries[idx].timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            self?.dismiss(id: id)
         }
     }
 
@@ -1066,11 +1191,20 @@ final class ToastCenter {
 }
 
 private final class ToastCardView: NSView {
+    private let onHoverChange: (Bool) -> Void
     private let onDismiss: () -> Void
+    private var trackingAreaRef: NSTrackingArea?
     override var wantsUpdateLayer: Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
 
-    init(title: String, detail: String?, style: ToastCenter.Style, onDismiss: @escaping () -> Void) {
+    init(
+        title: String,
+        detail: String?,
+        style: ToastCenter.Style,
+        onHoverChange: @escaping (Bool) -> Void,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.onHoverChange = onHoverChange
         self.onDismiss = onDismiss
         super.init(frame: .zero)
         wantsLayer = true
@@ -1102,13 +1236,36 @@ private final class ToastCardView: NSView {
 
     required init?(coder: NSCoder) { nil }
 
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChange(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverChange(false)
+    }
+
     override func updateLayer() {
         guard let layer else { return }
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         layer.cornerRadius = 11
         layer.cornerCurve = .continuous
-        layer.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.96).cgColor
-        layer.borderWidth = 1
-        layer.borderColor = NSColor.separatorColor.withAlphaComponent(0.32).cgColor
+        layer.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(reduceTransparency ? 1.0 : 0.96).cgColor
+        layer.borderWidth = increaseContrast ? 1.5 : 1
+        layer.borderColor = NSColor.separatorColor.withAlphaComponent(increaseContrast ? 0.65 : 0.32).cgColor
         layer.shadowColor = NSColor.black.cgColor
         layer.shadowOpacity = 0.16
         layer.shadowRadius = 10
