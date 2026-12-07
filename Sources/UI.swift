@@ -100,11 +100,15 @@ final class Card: NSStackView {
 
     override func updateLayer() {
         guard let layer else { return }
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let bgAlpha: CGFloat = reduceTransparency ? 1.0 : UI.cardBackgroundAlpha
+        let borderAlpha: CGFloat = increaseContrast ? 0.60 : UI.cardBorderAlpha
         layer.cornerRadius = UI.cardCornerRadius
         layer.cornerCurve = .continuous
-        layer.borderWidth = borderTint == nil ? 1 : 1.5
-        layer.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(UI.cardBackgroundAlpha).cgColor
-        layer.borderColor = (borderTint ?? NSColor.separatorColor.withAlphaComponent(UI.cardBorderAlpha)).cgColor
+        layer.borderWidth = (borderTint != nil || increaseContrast) ? 1.5 : 1
+        layer.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(bgAlpha).cgColor
+        layer.borderColor = (borderTint ?? NSColor.separatorColor.withAlphaComponent(borderAlpha)).cgColor
     }
 }
 
@@ -123,11 +127,12 @@ final class BorderedContainer: NSView {
 
     override func updateLayer() {
         guard let layer else { return }
+        let increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         layer.cornerRadius = radius
         layer.cornerCurve = .continuous
         layer.masksToBounds = true
-        layer.borderWidth = 1
-        layer.borderColor = NSColor.separatorColor.withAlphaComponent(UI.cardBorderAlpha).cgColor
+        layer.borderWidth = increaseContrast ? 1.5 : 1
+        layer.borderColor = NSColor.separatorColor.withAlphaComponent(increaseContrast ? 0.60 : UI.cardBorderAlpha).cgColor
         layer.backgroundColor = NSColor.textBackgroundColor.cgColor
     }
 }
@@ -598,7 +603,22 @@ enum UI {
         view.layer?.add(fade, forKey: "toolboxReveal")
     }
 
-    static let workbenchAccent = NSColor(srgbRed: 49.0 / 255, green: 95.0 / 255, blue: 196.0 / 255, alpha: 1)
+    /// 随浅色/深色外观及「增强对比度」无障碍选项自适应的工作台强调色。
+    static let workbenchAccent = NSColor(name: nil) { appearance in
+        let best = appearance.bestMatch(from: [.aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua])
+        let isDark = (best == .darkAqua || best == .accessibilityHighContrastDarkAqua)
+        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+            || best == .accessibilityHighContrastAqua
+            || best == .accessibilityHighContrastDarkAqua
+        if isDark {
+            return highContrast
+                ? NSColor(srgbRed: 145.0 / 255, green: 187.0 / 255, blue: 255.0 / 255, alpha: 1)
+                : NSColor(srgbRed: 107.0 / 255, green: 161.0 / 255, blue: 255.0 / 255, alpha: 1)
+        }
+        return highContrast
+            ? NSColor(srgbRed: 30.0 / 255, green: 70.0 / 255, blue: 168.0 / 255, alpha: 1)
+            : NSColor(srgbRed: 49.0 / 255, green: 95.0 / 255, blue: 196.0 / 255, alpha: 1)
+    }
     static func label(_ text: String, size: CGFloat = 13, weight: NSFont.Weight = .regular,
                       color: NSColor = .labelColor) -> NSTextField {
         let field = NSTextField(labelWithString: text)
