@@ -57,10 +57,16 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     private var loginButton: LiquidToggle?
     private var loginStatusLabel: NSTextField?
     private let frostedBackground = NSVisualEffectView()
+    private let contentBackground = NSVisualEffectView()
     private let backgroundTint = NSBox()
     private let backgroundOpacityKey = "backgroundTintPercent"
     private let backgroundOpacityLabel = UI.note("")
     private var backgroundOpacitySlider: WakeSlider?
+    private var sidebarRail: NSView?
+    private var sidebarWidthConstraint: NSLayoutConstraint?
+    private var runBarView: NSStackView?
+    private var isSidebarHidden = false
+    private var accessibilityObserver: NSObjectProtocol?
 
     // MARK: - 生命周期
 
@@ -85,6 +91,13 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             )
         }
         runner.onAlert = { [weak self] title, detail in self?.showAlert(title, detail) }
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshAccessibilityAppearance()
+        }
 
         if CommandLine.arguments.contains("--check-login") {
             runLoginCheck()
@@ -114,6 +127,10 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     func applicationDidBecomeActive(_ notification: Notification) { updateLoginControls() }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let observer = accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            accessibilityObserver = nil
+        }
         buildReaper.cancelAll()
         ToolboxProcesses.shutDown()
     }
@@ -140,6 +157,10 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
 
         let fileItem = NSMenuItem()
         let file = NSMenu(title: "文件")
+        let runItem = file.addItem(withTitle: L("安装并启动", "Install & Launch"), action: #selector(runFromMenu), keyEquivalent: "r")
+        runItem.keyEquivalentModifierMask = [.command, .shift]
+        runItem.target = self
+        file.addItem(.separator())
         file.addItem(withTitle: "关闭窗口", action: #selector(closeMainWindow), keyEquivalent: "w").target = self
         fileItem.submenu = file
         main.addItem(fileItem)
@@ -167,10 +188,24 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             item.tag = page.rawValue
         }
         view.addItem(.separator())
+        let toggleSidebarItem = view.addItem(withTitle: L("隐藏边栏", "Hide Sidebar"), action: #selector(toggleSidebar), keyEquivalent: "s")
+        toggleSidebarItem.keyEquivalentModifierMask = [.command, .option]
+        toggleSidebarItem.target = self
+        view.addItem(.separator())
         let refresh = view.addItem(withTitle: "刷新设备", action: #selector(refreshDevices), keyEquivalent: "r")
         refresh.target = self
         viewItem.submenu = view
         main.addItem(viewItem)
+
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: L("窗口", "Window"))
+        windowMenu.addItem(withTitle: L("最小化", "Minimize"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: L("缩放", "Zoom"), action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(.separator())
+        windowMenu.addItem(withTitle: L("前置全部窗口", "Bring All to Front"), action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+        windowItem.submenu = windowMenu
+        main.addItem(windowItem)
+        NSApp.windowsMenu = windowMenu
         NSApp.mainMenu = main
     }
 
@@ -179,10 +214,40 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         case #selector(closeMainWindow): return window?.isVisible == true
         case #selector(findInLogs): return canFindInLogs
         case #selector(refreshDevices): return !isRefreshingDevices
+        case #selector(runFromMenu): return runButton?.isEnabled == true
+        case #selector(toggleSidebar):
+            menuItem.title = isSidebarHidden ? L("显示边栏", "Show Sidebar") : L("隐藏边栏", "Hide Sidebar")
+            return window?.isVisible == true
         case #selector(openPageFromMenu(_:)):
             menuItem.state = currentPage?.rawValue == menuItem.tag ? .on : .off
             return true
         default: return true
+        }
+    }
+
+    @objc private func runFromMenu() {
+        guard let command = runCommand, runButton?.isEnabled == true else { return }
+        run(command.tool, command.arguments)
+    }
+
+    @objc private func toggleSidebar() {
+        isSidebarHidden.toggle()
+        let targetWidth: CGFloat = isSidebarHidden ? 0 : 192
+        sidebarRail?.isHidden = isSidebarHidden
+        if let runBarView {
+            var insets = runBarView.edgeInsets
+            insets.left = isSidebarHidden ? 76 : UI.pageMargin
+            runBarView.edgeInsets = insets
+        }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            sidebarWidthConstraint?.constant = targetWidth
+            window?.contentView?.layoutSubtreeIfNeeded()
+        } else {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.2
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                sidebarWidthConstraint?.animator().constant = targetWidth
+            }
         }
     }
 
@@ -233,7 +298,6 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                              backing: .buffered, defer: false)
         panel.title = L("开发工具箱", "Developer Toolbox")
-        panel.appearance = NSAppearance(named: .aqua)
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
         panel.isMovableByWindowBackground = true
@@ -295,10 +359,16 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         panel.contentView = root
         frostedBackground.material = .sidebar
         frostedBackground.blendingMode = .behindWindow
-        frostedBackground.state = .active
-        frostedBackground.frame = root.bounds
-        frostedBackground.autoresizingMask = [.width, .height]
+        frostedBackground.state = .followsWindowActiveState
+        frostedBackground.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(frostedBackground)
+
+        contentBackground.material = .windowBackground
+        contentBackground.blendingMode = .behindWindow
+        contentBackground.state = .followsWindowActiveState
+        contentBackground.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(contentBackground)
+
         backgroundTint.boxType = .custom
         backgroundTint.borderWidth = 0
         backgroundTint.fillColor = .windowBackgroundColor
@@ -310,12 +380,25 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             columnView.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(columnView)
         }
+        sidebarRail = rail
+        let railWidth = rail.widthAnchor.constraint(equalToConstant: 192)
+        sidebarWidthConstraint = railWidth
         ToastCenter.shared.attach(to: root)
         NSLayoutConstraint.activate([
+            frostedBackground.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            frostedBackground.topAnchor.constraint(equalTo: root.topAnchor),
+            frostedBackground.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            frostedBackground.trailingAnchor.constraint(equalTo: body.leadingAnchor),
+
+            contentBackground.leadingAnchor.constraint(equalTo: body.leadingAnchor),
+            contentBackground.topAnchor.constraint(equalTo: root.topAnchor),
+            contentBackground.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            contentBackground.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+
             rail.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 8),
             rail.topAnchor.constraint(equalTo: root.topAnchor, constant: 6),
             rail.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -8),
-            rail.widthAnchor.constraint(equalToConstant: 192),
+            railWidth,
             body.leadingAnchor.constraint(equalTo: rail.trailingAnchor, constant: 4),
             body.topAnchor.constraint(equalTo: root.topAnchor),
             body.bottomAnchor.constraint(equalTo: root.bottomAnchor),
@@ -398,6 +481,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         bar.setCustomSpacing(4, after: runDevicePicker)
         bar.setCustomSpacing(4, after: refresh)
         bar.edgeInsets = NSEdgeInsets(top: 16, left: UI.pageMargin, bottom: 16, right: UI.pageMargin)
+        runBarView = bar
         return bar
     }
 
@@ -440,6 +524,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             let cell = NSTableCellView()
             let icon = NSImageView(image: NSImage(systemSymbolName: page.symbol, accessibilityDescription: nil) ?? NSImage())
             icon.symbolConfiguration = .init(pointSize: 13, weight: .medium)
+            icon.contentTintColor = UI.workbenchAccent
             icon.setAccessibilityElement(false)
             icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
             let label = UI.label(page.localizedTitle, size: 13, weight: .medium)
@@ -1005,8 +1090,22 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
 
     private func applyBackgroundOpacity(_ rawValue: Double) {
         let percent = rawValue.rounded()
-        backgroundTint.alphaValue = CGFloat(percent / 100)
-        backgroundOpacityLabel.stringValue = "\(Int(percent))%"
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        backgroundTint.alphaValue = reduceTransparency ? 1.0 : CGFloat(percent / 100)
+        backgroundOpacityLabel.stringValue = reduceTransparency ? L("实底", "Solid") : "\(Int(percent))%"
+    }
+
+    private func refreshAccessibilityAppearance() {
+        applyBackgroundOpacity(UserDefaults.standard.double(forKey: backgroundOpacityKey))
+        func markNeedsDisplayRecursively(_ view: NSView) {
+            view.needsDisplay = true
+            for subview in view.subviews {
+                markNeedsDisplayRecursively(subview)
+            }
+        }
+        if let root = window?.contentView {
+            markNeedsDisplayRecursively(root)
+        }
     }
 
     private func run(_ tool: Tool, _ arguments: [String], name: String? = nil) {
@@ -1228,13 +1327,22 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         opacity.doubleValue = UserDefaults.standard.double(forKey: backgroundOpacityKey)
         applyBackgroundOpacity(opacity.doubleValue)
 
-        // 交互组件自检
+        // 交互组件与无障碍键盘操作自检
+        guard opacity.acceptsFirstResponder, opacity.accessibilityRole() == .slider else {
+            print("WakeSlider 无障碍自检失败")
+            exit(1)
+        }
+        let toggleTest = LiquidToggle(title: "测试开关", isOn: false)
+        guard toggleTest.acceptsFirstResponder, toggleTest.accessibilityPerformPress(), toggleTest.state == .on else {
+            print("LiquidToggle 无障碍键盘自检失败")
+            exit(1)
+        }
         let slideConfirm = SlideToConfirmView()
         var didConfirmSlide = false
         slideConfirm.onConfirm = { didConfirmSlide = true }
-        slideConfirm.confirmForSelfTest()
-        guard slideConfirm.isConfirmed, didConfirmSlide else {
-            print("SlideToConfirm 自检失败")
+        guard slideConfirm.acceptsFirstResponder, slideConfirm.accessibilityPerformPress(),
+              slideConfirm.isConfirmed, didConfirmSlide else {
+            print("SlideToConfirm 无障碍与确认自检失败")
             exit(1)
         }
         slideConfirm.reset()
