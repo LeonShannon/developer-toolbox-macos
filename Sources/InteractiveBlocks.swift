@@ -877,6 +877,7 @@ final class LiquidToggle: NSView {
     var isEnabled: Bool = true {
         didSet { alphaValue = isEnabled ? 1.0 : 0.55 }
     }
+    let trailingSwitch: Bool
     var onChange: ((Bool) -> Void)?
 
     override var wantsUpdateLayer: Bool { true }
@@ -884,6 +885,7 @@ final class LiquidToggle: NSView {
     override var acceptsFirstResponder: Bool { isEnabled }
     override var canBecomeKeyView: Bool { isEnabled }
     override var focusRingMaskBounds: NSRect { bounds }
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 26) }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard !isHidden, alphaValue > 0.01 else { return nil }
@@ -915,13 +917,16 @@ final class LiquidToggle: NSView {
         onChange?(state == .on)
     }
 
-    init(title: String, isOn: Bool = false, onChange: ((Bool) -> Void)? = nil) {
+    init(title: String, isOn: Bool = false, trailingSwitch: Bool = false, onChange: ((Bool) -> Void)? = nil) {
         self.title = title
         self.state = isOn ? .on : .off
+        self.trailingSwitch = trailingSwitch
         self.onChange = onChange
         super.init(frame: .zero)
         wantsLayer = true
         translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .vertical)
         setupUI()
     }
 
@@ -941,15 +946,25 @@ final class LiquidToggle: NSView {
         titleLabel.stringValue = title
         titleLabel.font = .systemFont(ofSize: 13)
         titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(titleLabel)
 
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(greaterThanOrEqualToConstant: 24),
-            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pillWidth + 10),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
-            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
+        if trailingSwitch {
+            NSLayoutConstraint.activate([
+                heightAnchor.constraint(equalToConstant: 26),
+                titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor),
+                titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -(pillWidth + 12)),
+                titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            ])
+        } else {
+            NSLayoutConstraint.activate([
+                heightAnchor.constraint(equalToConstant: 26),
+                titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pillWidth + 10),
+                titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
+                titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            ])
+        }
 
         setAccessibilityRole(.checkBox)
         setAccessibilityLabel(title)
@@ -967,9 +982,10 @@ final class LiquidToggle: NSView {
             pillLayer.addSublayer(thumbLayer)
         }
         let pillY = (bounds.height - pillHeight) / 2
+        let pillX = trailingSwitch ? max(0, bounds.width - pillWidth) : 0
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        pillLayer.frame = CGRect(x: 0, y: max(0, pillY), width: pillWidth, height: pillHeight)
+        pillLayer.frame = CGRect(x: pillX, y: max(0, pillY), width: pillWidth, height: pillHeight)
         CATransaction.commit()
     }
 
