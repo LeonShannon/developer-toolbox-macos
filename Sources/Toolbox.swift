@@ -19,7 +19,8 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
     private var window: NSWindow?
-    private let sidebar = NSTableView()
+    private let sidebar = AnimatedSidebarTableView()
+    private var lastSelectedSidebarRow: Int = -1
     private let tabs = NSTabView()
 
     // 顶部运行栏
@@ -323,6 +324,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         sidebar.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         sidebar.allowsEmptySelection = false
         sidebar.backgroundColor = .clear
+        sidebar.motionStyle = SidebarMotionPreferences.style
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("page"))
         column.width = 170
         column.resizingMask = .autoresizingMask
@@ -521,22 +523,8 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             ])
             return cell
         case .page(let page):
-            let cell = NSTableCellView()
-            let icon = NSImageView(image: NSImage(systemSymbolName: page.symbol, accessibilityDescription: nil) ?? NSImage())
-            icon.symbolConfiguration = .init(pointSize: 13, weight: .medium)
-            icon.contentTintColor = UI.workbenchAccent
-            icon.setAccessibilityElement(false)
-            icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
-            let label = UI.label(page.localizedTitle, size: 13, weight: .medium)
-            cell.setAccessibilityLabel(page.localizedTitle)
-            let rowView = UI.hstack([icon, label], spacing: 8)
-            cell.addSubview(rowView)
-            rowView.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                rowView.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 8),
-                rowView.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -8),
-                rowView.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-            ])
+            let cell = SidebarPageCellView(symbol: page.symbol, title: page.localizedTitle)
+            cell.applySelection(isSelected: tableView.selectedRow == row, style: sidebar.motionStyle, animated: false)
             return cell
         }
     }
@@ -552,13 +540,31 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         runner.isHidden = page == .logs || (!runner.isRunning && (page == .settings || page == .wireless))
     }
 
+    private func refreshSidebarCellsSelection(animated: Bool) {
+        let selected = sidebar.selectedRow
+        let style = sidebar.motionStyle
+        for r in 0..<sidebarRows.count {
+            guard let cell = sidebar.view(atColumn: 0, row: r, makeIfNecessary: false) as? SidebarPageCellView else { continue }
+            cell.applySelection(isSelected: r == selected, style: style, animated: animated && r == selected)
+        }
+    }
+
     func tableViewSelectionDidChange(_ notification: Notification) {
         let row = sidebar.selectedRow
         guard row >= 0, row < sidebarRows.count, case .page(let page) = sidebarRows[row] else { return }
+        let previousRow = lastSelectedSidebarRow
         let changedPage = currentPage != page
+        let direction: Int = (previousRow >= 0 && previousRow != row) ? (row > previousRow ? 1 : -1) : 0
+        lastSelectedSidebarRow = row
+
+        sidebar.moveSelectionPill(toRow: row, animated: changedPage && previousRow >= 0)
+        refreshSidebarCellsSelection(animated: changedPage && previousRow >= 0)
+
         tabs.selectTabViewItem(at: page.rawValue)
         updateRunnerVisibility()
-        if changedPage { UI.fadeIn(tabs) }
+        if changedPage {
+            UI.revealPage(tabs, direction: SidebarMotionPreferences.directionalTransition ? direction : 0)
+        }
         if page == .settings { updateLoginControls() }
         if page == .wireless && !CommandLine.arguments.contains("--check") && !CommandLine.arguments.contains("--snapshot") {
             wirelessController.scanWirelessDevices()
@@ -1007,11 +1013,21 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         item.view = makePageView(page)
     }
 
+    private func settingsRow(_ title: String, control: NSView, trailing: NSView? = nil) -> NSStackView {
+        let label = UI.label(title, size: 13, weight: .regular)
+        var items: [NSView] = [label, UI.spacer(), control]
+        if let trailing { items.append(trailing) }
+        let row = UI.hstack(items, spacing: 10)
+        row.heightAnchor.constraint(greaterThanOrEqualToConstant: 26).isActive = true
+        row.setContentHuggingPriority(.required, for: .vertical)
+        return row
+    }
+
     private func makeSettingsPreferencesCard() -> Card {
-        let card = Card()
+        let card = Card(spacing: 12)
         card.addFullWidth(UI.cardHeader(symbol: "globe",
                                         title: L("偏好设置", "Preferences"),
-                                        detail: L("调整窗口外观、界面语言（重启后生效）和平台模块。", "Adjust the window appearance, interface language (relaunch to apply), and platform modules.")))
+                                        detail: L("调整窗口外观、动效手感、界面语言（重启后生效）和平台模块。", "Adjust window appearance, sidebar motion, language (relaunch to apply), and platform modules.")))
         let opacityTitle = L("磨砂底色不透明度", "Frosted background opacity")
         let initialOpacity = UserDefaults.standard.double(forKey: backgroundOpacityKey)
         let opacity = WakeSlider(value: initialOpacity, minValue: 0, maxValue: 100) { [weak self] value in
@@ -1024,7 +1040,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         backgroundOpacityLabel.widthAnchor.constraint(equalToConstant: 38).isActive = true
         backgroundOpacityLabel.alignment = .right
         applyBackgroundOpacity(initialOpacity)
-        card.addFullWidth(UI.hstack([UI.note(opacityTitle), UI.spacer(), opacity, backgroundOpacityLabel], spacing: 10))
+        card.addFullWidth(settingsRow(opacityTitle, control: opacity, trailing: backgroundOpacityLabel))
 
         let langPicker = MagneticSegmentedControl(
             labels: [L("跟随系统", "System"), "简体中文", "English"],
@@ -1039,11 +1055,37 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             )
         }
         langPicker.selectedSegmentBezelColor = UI.workbenchAccent
-        card.addFullWidth(UI.hstack([UI.note(L("界面语言", "Language")), UI.spacer(), langPicker], spacing: 10))
+        card.addFullWidth(settingsRow(L("界面语言", "Language"), control: langPicker))
+
+        let sidebarStylePicker = MagneticSegmentedControl(
+            labels: [L("磁吸滑块", "Magnetic"), L("极简平滑", "Minimal")],
+            selected: SidebarMotionStyle.allCases.firstIndex(of: SidebarMotionPreferences.style) ?? 0
+        ) { [weak self] index in
+            guard SidebarMotionStyle.allCases.indices.contains(index) else { return }
+            let style = SidebarMotionStyle.allCases[index]
+            SidebarMotionPreferences.style = style
+            self?.sidebar.motionStyle = style
+            self?.refreshSidebarCellsSelection(animated: false)
+        }
+        sidebarStylePicker.selectedSegmentBezelColor = UI.workbenchAccent
+        card.addFullWidth(settingsRow(L("侧栏切换动效", "Sidebar transition"), control: sidebarStylePicker))
+
+        let directionalToggle = LiquidToggle(
+            title: L("右侧页面方向微位移", "Directional page transition"),
+            isOn: SidebarMotionPreferences.directionalTransition,
+            trailingSwitch: true
+        ) { enabled in
+            SidebarMotionPreferences.directionalTransition = enabled
+        }
+        directionalToggle.bezelColor = UI.workbenchAccent
+        card.addFullWidth(directionalToggle)
+
+        card.addFullWidth(UI.separator())
 
         let harmonyToggle = LiquidToggle(
             title: L("显示鸿蒙构建与缓存模块", "Show HarmonyOS build & cache tools"),
-            isOn: ModuleVisibility.showHarmony
+            isOn: ModuleVisibility.showHarmony,
+            trailingSwitch: true
         ) { [weak self] isOn in
             ModuleVisibility.showHarmony = isOn
             self?.rebuildPage(.build)
@@ -1056,11 +1098,13 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         }
         harmonyToggle.bezelColor = UI.workbenchAccent
         card.addFullWidth(harmonyToggle)
+
         card.addFullWidth(UI.separator())
 
         let autoReapToggle = LiquidToggle(
             title: L("打包空闲后自动回收构建进程（Release 3 分钟）", "Auto-stop idle build daemons (3m after Release)"),
-            isOn: BuildReaper.isEnabled
+            isOn: BuildReaper.isEnabled,
+            trailingSwitch: true
         ) { [weak self] enabled in
             BuildReaper.isEnabled = enabled
             self?.reapMinutesPicker?.isEnabled = enabled
@@ -1084,7 +1128,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         minutesPicker.selectedSegmentBezelColor = UI.workbenchAccent
         minutesPicker.isEnabled = BuildReaper.isEnabled
         reapMinutesPicker = minutesPicker
-        card.addFullWidth(UI.hstack([UI.note(L("Debug 空闲回收延迟", "Debug idle reap delay")), UI.spacer(), minutesPicker], spacing: 10))
+        card.addFullWidth(settingsRow(L("Debug 空闲回收延迟", "Debug idle reap delay"), control: minutesPicker))
         return card
     }
 
@@ -1743,14 +1787,352 @@ private final class ToolboxWindow: NSWindow {
     }
 }
 
+enum SidebarMotionStyle: String, CaseIterable {
+    case magnetic
+    case minimal
+}
+
+enum SidebarMotionPreferences {
+    private static let styleKey = "sidebarMotionStyle"
+    private static let directionalKey = "sidebarDirectionalTransition"
+
+    static var style: SidebarMotionStyle {
+        get {
+            guard let raw = UserDefaults.standard.string(forKey: styleKey),
+                  let parsed = SidebarMotionStyle(rawValue: raw) else { return .magnetic }
+            return parsed
+        }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: styleKey) }
+    }
+
+    static var directionalTransition: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: directionalKey) == nil { return true }
+            return UserDefaults.standard.bool(forKey: directionalKey)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: directionalKey) }
+    }
+}
+
+/// 支持浮动选中滑块（磁吸弹簧 / 极简平滑）与鼠标 Hover 跟随的侧栏表格视图。
+private final class AnimatedSidebarTableView: NSTableView {
+    var motionStyle: SidebarMotionStyle = .magnetic {
+        didSet {
+            updateIndicatorColors()
+            if selectedRow >= 0 {
+                moveSelectionPill(toRow: selectedRow, animated: false)
+            }
+        }
+    }
+
+    private let selectionPillLayer = CALayer()
+    private let accentBarLayer = CALayer()
+    private let hoverPillLayer = CALayer()
+    private var hoveredRow: Int = -1
+    private var hoverTrackingArea: NSTrackingArea?
+    private var hasPositionedSelection = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupLayers()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setupLayers()
+    }
+
+    private func setupLayers() {
+        wantsLayer = true
+        selectionPillLayer.cornerRadius = 8
+        selectionPillLayer.cornerCurve = .continuous
+        selectionPillLayer.zPosition = -1
+        selectionPillLayer.opacity = 0
+
+        accentBarLayer.cornerRadius = 1.5
+        accentBarLayer.cornerCurve = .continuous
+        selectionPillLayer.addSublayer(accentBarLayer)
+
+        hoverPillLayer.cornerRadius = 8
+        hoverPillLayer.cornerCurve = .continuous
+        hoverPillLayer.zPosition = -2
+        hoverPillLayer.opacity = 0
+
+        ensureLayersAttached()
+        updateIndicatorColors()
+    }
+
+    private func ensureLayersAttached() {
+        guard let root = layer else { return }
+        if hoverPillLayer.superlayer !== root { root.addSublayer(hoverPillLayer) }
+        if selectionPillLayer.superlayer !== root { root.addSublayer(selectionPillLayer) }
+    }
+
+    private func updateIndicatorColors() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        switch motionStyle {
+        case .magnetic:
+            selectionPillLayer.backgroundColor = UI.workbenchAccent.withAlphaComponent(isDark ? 0.17 : 0.13).cgColor
+            selectionPillLayer.borderWidth = 0.75
+            selectionPillLayer.borderColor = UI.workbenchAccent.withAlphaComponent(isDark ? 0.30 : 0.22).cgColor
+            accentBarLayer.backgroundColor = UI.workbenchAccent.cgColor
+            accentBarLayer.opacity = 1
+        case .minimal:
+            selectionPillLayer.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.11 : 0.075).cgColor
+            selectionPillLayer.borderWidth = 0
+            selectionPillLayer.borderColor = nil
+            accentBarLayer.opacity = 0
+        }
+        hoverPillLayer.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.065 : 0.045).cgColor
+        CATransaction.commit()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateIndicatorColors()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        let pt = convert(event.locationInWindow, from: nil)
+        let row = self.row(at: pt)
+        updateHover(row: row)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        updateHover(row: -1)
+    }
+
+    private func isRowSelectable(_ row: Int) -> Bool {
+        guard row >= 0, row < numberOfRows else { return false }
+        return delegate?.tableView?(self, shouldSelectRow: row) ?? true
+    }
+
+    private func updateHover(row: Int) {
+        let validRow = (row != selectedRow && isRowSelectable(row)) ? row : -1
+        guard validRow != hoveredRow else { return }
+        hoveredRow = validRow
+        ensureLayersAttached()
+
+        if validRow < 0 {
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.14)
+            hoverPillLayer.opacity = 0
+            CATransaction.commit()
+            return
+        }
+
+        let target = pillRect(forRow: validRow)
+        let wasHidden = hoverPillLayer.opacity < 0.01
+        CATransaction.begin()
+        CATransaction.setDisableActions(wasHidden || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        CATransaction.setAnimationDuration(0.14)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        hoverPillLayer.frame = target
+        hoverPillLayer.opacity = 1
+        CATransaction.commit()
+    }
+
+    private func pillRect(forRow row: Int) -> CGRect {
+        rect(ofRow: row).insetBy(dx: 6, dy: 2)
+    }
+
+    private func layoutAccentBar(in pillBounds: CGRect) {
+        let barHeight: CGFloat = 16
+        let barY = (pillBounds.height - barHeight) / 2
+        accentBarLayer.frame = CGRect(x: 4, y: barY, width: 3, height: barHeight)
+    }
+
+    func moveSelectionPill(toRow row: Int, animated: Bool) {
+        ensureLayersAttached()
+        guard row >= 0, row < numberOfRows else {
+            selectionPillLayer.opacity = 0
+            return
+        }
+        if hoveredRow == row { updateHover(row: -1) }
+        let target = pillRect(forRow: row)
+        guard target.width > 1, target.height > 1 else { return }
+
+        let targetPos = CGPoint(x: target.midX, y: target.midY)
+        let targetBounds = CGRect(origin: .zero, size: target.size)
+        let shouldAnimate = animated && hasPositionedSelection && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+        if !shouldAnimate {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            selectionPillLayer.removeAllAnimations()
+            selectionPillLayer.bounds = targetBounds
+            selectionPillLayer.position = targetPos
+            selectionPillLayer.opacity = 1
+            layoutAccentBar(in: targetBounds)
+            CATransaction.commit()
+            hasPositionedSelection = true
+            return
+        }
+
+        let currentPos = selectionPillLayer.presentation()?.position ?? selectionPillLayer.position
+        let currentBounds = selectionPillLayer.presentation()?.bounds ?? selectionPillLayer.bounds
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        selectionPillLayer.bounds = targetBounds
+        selectionPillLayer.position = targetPos
+        selectionPillLayer.opacity = 1
+        layoutAccentBar(in: targetBounds)
+        CATransaction.commit()
+
+        selectionPillLayer.removeAnimation(forKey: "pillMove")
+        selectionPillLayer.removeAnimation(forKey: "pillBounds")
+        accentBarLayer.removeAnimation(forKey: "barStretch")
+
+        switch motionStyle {
+        case .magnetic:
+            let posAnim = CASpringAnimation(keyPath: "position")
+            posAnim.fromValue = currentPos
+            posAnim.toValue = targetPos
+            posAnim.stiffness = 380
+            posAnim.damping = 28
+            posAnim.mass = 0.85
+            posAnim.duration = posAnim.settlingDuration
+            selectionPillLayer.add(posAnim, forKey: "pillMove")
+
+            if currentBounds.size != targetBounds.size {
+                let boundsAnim = CASpringAnimation(keyPath: "bounds")
+                boundsAnim.fromValue = currentBounds
+                boundsAnim.toValue = targetBounds
+                boundsAnim.stiffness = 380
+                boundsAnim.damping = 28
+                boundsAnim.mass = 0.85
+                boundsAnim.duration = boundsAnim.settlingDuration
+                selectionPillLayer.add(boundsAnim, forKey: "pillBounds")
+            }
+
+            let stretch = CAKeyframeAnimation(keyPath: "transform.scale.y")
+            stretch.values = [1.0, 1.32, 0.94, 1.0]
+            stretch.keyTimes = [0, 0.35, 0.72, 1.0]
+            stretch.duration = 0.28
+            stretch.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            accentBarLayer.add(stretch, forKey: "barStretch")
+
+        case .minimal:
+            let timing = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+            let posAnim = CABasicAnimation(keyPath: "position")
+            posAnim.fromValue = currentPos
+            posAnim.toValue = targetPos
+            posAnim.duration = 0.20
+            posAnim.timingFunction = timing
+            selectionPillLayer.add(posAnim, forKey: "pillMove")
+
+            if currentBounds.size != targetBounds.size {
+                let boundsAnim = CABasicAnimation(keyPath: "bounds")
+                boundsAnim.fromValue = currentBounds
+                boundsAnim.toValue = targetBounds
+                boundsAnim.duration = 0.20
+                boundsAnim.timingFunction = timing
+                selectionPillLayer.add(boundsAnim, forKey: "pillBounds")
+            }
+        }
+        hasPositionedSelection = true
+    }
+
+    override func layout() {
+        super.layout()
+        if selectedRow >= 0 {
+            moveSelectionPill(toRow: selectedRow, animated: false)
+        }
+        if hoveredRow >= 0, hoveredRow != selectedRow {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            hoverPillLayer.frame = pillRect(forRow: hoveredRow)
+            CATransaction.commit()
+        }
+    }
+}
+
+private final class SidebarPageCellView: NSTableCellView {
+    private let iconView: NSImageView
+    private let titleField: NSTextField
+
+    init(symbol: String, title: String) {
+        let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
+        icon.symbolConfiguration = .init(pointSize: 13, weight: .medium)
+        icon.contentTintColor = UI.workbenchAccent
+        icon.setAccessibilityElement(false)
+        icon.wantsLayer = true
+        icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
+
+        let label = UI.label(title, size: 13, weight: .medium)
+        self.iconView = icon
+        self.titleField = label
+        super.init(frame: .zero)
+        setAccessibilityLabel(title)
+
+        let rowView = UI.hstack([icon, label], spacing: 8)
+        addSubview(rowView)
+        rowView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            rowView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            rowView.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
+            rowView.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func applySelection(isSelected: Bool, style: SidebarMotionStyle, animated: Bool) {
+        titleField.font = .systemFont(ofSize: 13, weight: isSelected ? .semibold : .regular)
+        titleField.textColor = isSelected ? .labelColor : .labelColor.withAlphaComponent(0.84)
+        switch style {
+        case .magnetic:
+            iconView.contentTintColor = isSelected ? UI.workbenchAccent : UI.workbenchAccent.withAlphaComponent(0.76)
+        case .minimal:
+            iconView.contentTintColor = isSelected ? UI.workbenchAccent : .secondaryLabelColor
+        }
+
+        if animated && isSelected && style == .magnetic && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+           let iconLayer = iconView.layer {
+            let bounds = iconLayer.bounds
+            if bounds.width > 0, bounds.height > 0 {
+                let cx = bounds.midX
+                let cy = bounds.midY
+                func centeredScale(_ s: CGFloat) -> CATransform3D {
+                    var t = CATransform3DIdentity
+                    t = CATransform3DTranslate(t, cx, cy, 0)
+                    t = CATransform3DScale(t, s, s, 1)
+                    t = CATransform3DTranslate(t, -cx, -cy, 0)
+                    return t
+                }
+                let pop = CAKeyframeAnimation(keyPath: "transform")
+                pop.values = [centeredScale(0.86), centeredScale(1.12), centeredScale(1.0)].map { NSValue(caTransform3D: $0) }
+                pop.keyTimes = [0, 0.55, 1.0]
+                pop.duration = 0.24
+                pop.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                iconLayer.add(pop, forKey: "iconPop")
+            }
+        }
+    }
+}
+
 private final class SidebarRowView: NSTableRowView {
     override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
 
     override func drawSelection(in dirtyRect: NSRect) {
-        guard selectionHighlightStyle != .none else { return }
-        let rect = bounds.insetBy(dx: 6, dy: 2)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
-        UI.workbenchAccent.withAlphaComponent(0.15).setFill()
-        path.fill()
+        // 选中高亮由 AnimatedSidebarTableView 的浮动滑块层统一绘制与动画驱动。
     }
 }

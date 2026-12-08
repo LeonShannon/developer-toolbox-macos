@@ -80,12 +80,15 @@ final class ActionButton: NSButton {
 
 // MARK: - 卡片与图标
 
-/// 圆角卡片容器，随系统外观自动更新背景与描边。
+/// 圆角卡片容器，随系统外观自动更新背景与顶部高光渐变描边。
 final class Card: NSStackView {
     var borderTint: NSColor? {
         didSet { needsDisplay = true }
     }
     override var wantsUpdateLayer: Bool { true }
+
+    private let gradientBorderLayer = CAGradientLayer()
+    private let borderMaskLayer = CAShapeLayer()
 
     init(spacing: CGFloat = 12, insets: NSEdgeInsets = NSEdgeInsets(top: 16, left: UI.cardInset, bottom: 16, right: UI.cardInset)) {
         super.init(frame: .zero)
@@ -98,17 +101,72 @@ final class Card: NSStackView {
 
     required init?(coder: NSCoder) { nil }
 
+    override func layout() {
+        super.layout()
+        updateGradientBorderPath()
+    }
+
+    private func ensureGradientBorderInstalled(on layer: CALayer) {
+        if gradientBorderLayer.superlayer !== layer {
+            borderMaskLayer.fillColor = nil
+            borderMaskLayer.strokeColor = NSColor.white.cgColor
+            gradientBorderLayer.mask = borderMaskLayer
+            gradientBorderLayer.zPosition = 999
+            layer.addSublayer(gradientBorderLayer)
+        }
+    }
+
+    private func updateGradientBorderPath() {
+        guard layer != nil, !gradientBorderLayer.isHidden, bounds.width > 1, bounds.height > 1 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gradientBorderLayer.frame = bounds
+        let lineWidth: CGFloat = 1.0
+        let insetRect = bounds.insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
+        let radius = max(0, UI.cardCornerRadius - lineWidth / 2)
+        borderMaskLayer.frame = bounds
+        borderMaskLayer.lineWidth = lineWidth
+        borderMaskLayer.path = CGPath(roundedRect: insetRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        CATransaction.commit()
+    }
+
     override func updateLayer() {
         guard let layer else { return }
         let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         let increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         let bgAlpha: CGFloat = reduceTransparency ? 1.0 : UI.cardBackgroundAlpha
         let borderAlpha: CGFloat = increaseContrast ? 0.60 : UI.cardBorderAlpha
+
         layer.cornerRadius = UI.cardCornerRadius
         layer.cornerCurve = .continuous
-        layer.borderWidth = (borderTint != nil || increaseContrast) ? 1.5 : 1
         layer.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(bgAlpha).cgColor
-        layer.borderColor = (borderTint ?? NSColor.separatorColor.withAlphaComponent(borderAlpha)).cgColor
+
+        if borderTint != nil || increaseContrast {
+            gradientBorderLayer.isHidden = true
+            layer.borderWidth = 1.5
+            layer.borderColor = (borderTint ?? NSColor.separatorColor.withAlphaComponent(borderAlpha)).cgColor
+        } else {
+            ensureGradientBorderInstalled(on: layer)
+            layer.borderWidth = 0
+            layer.borderColor = nil
+
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let topColor = isDark
+                ? NSColor.white.withAlphaComponent(0.16)
+                : NSColor.black.withAlphaComponent(0.08)
+            let bottomColor = isDark
+                ? NSColor.white.withAlphaComponent(0.05)
+                : NSColor.black.withAlphaComponent(0.15)
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            gradientBorderLayer.isHidden = false
+            gradientBorderLayer.colors = [topColor.cgColor, bottomColor.cgColor]
+            gradientBorderLayer.startPoint = CGPoint(x: 0.5, y: layer.isGeometryFlipped ? 0.0 : 1.0)
+            gradientBorderLayer.endPoint = CGPoint(x: 0.5, y: layer.isGeometryFlipped ? 1.0 : 0.0)
+            CATransaction.commit()
+            updateGradientBorderPath()
+        }
     }
 }
 
@@ -592,15 +650,50 @@ enum UI {
     static let cardBorderAlpha: CGFloat = 0.25
 
     static func fadeIn(_ view: NSView) {
+        revealPage(view, direction: 0)
+    }
+
+    /// 页面切换过渡：direction > 0 表示侧栏向下切（新页从下方微浮），< 0 表示向上切，0 为纯淡入。
+    static func revealPage(_ view: NSView, direction: Int) {
         guard view.window?.isVisible == true, !view.isHiddenOrHasHiddenAncestor,
               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
         view.wantsLayer = true
+        guard let layer = view.layer else { return }
+        layer.removeAnimation(forKey: "toolboxReveal")
+
+        let timing = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+        if direction == 0 {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0.55
+            fade.toValue = 1
+            fade.duration = 0.16
+            fade.timingFunction = timing
+            layer.add(fade, forKey: "toolboxReveal")
+            return
+        }
+
+        let offset: CGFloat = 9
+        let signedOffset: CGFloat = {
+            if layer.isGeometryFlipped {
+                return direction > 0 ? offset : -offset
+            } else {
+                return direction > 0 ? -offset : offset
+            }
+        }()
+
         let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 0.55
-        fade.toValue = 1
-        fade.duration = 0.16
-        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        view.layer?.add(fade, forKey: "toolboxReveal")
+        fade.fromValue = 0.42
+        fade.toValue = 1.0
+
+        let slide = CABasicAnimation(keyPath: "transform.translation.y")
+        slide.fromValue = signedOffset
+        slide.toValue = 0
+
+        let group = CAAnimationGroup()
+        group.animations = [fade, slide]
+        group.duration = 0.20
+        group.timingFunction = timing
+        layer.add(group, forKey: "toolboxReveal")
     }
 
     /// 随浅色/深色外观及「增强对比度」无障碍选项自适应的工作台强调色。
