@@ -165,47 +165,70 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         let main = NSMenu()
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: ",").target = self
+        appMenu.addItem(withTitle: L("设置…", "Settings…"), action: #selector(showSettings), keyEquivalent: ",").target = self
         appMenu.addItem(.separator())
-        let hide = appMenu.addItem(withTitle: "隐藏开发工具箱", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hide = appMenu.addItem(withTitle: L("隐藏开发工具箱", "Hide Developer Toolbox"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         hide.target = NSApp
+        let hideOthers = appMenu.addItem(withTitle: L("隐藏其他", "Hide Others"), action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        hideOthers.target = NSApp
+        let showAll = appMenu.addItem(withTitle: L("全部显示", "Show All"), action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        showAll.target = NSApp
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "退出开发工具箱", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q").target = NSApp
+        appMenu.addItem(withTitle: L("退出开发工具箱", "Quit Developer Toolbox"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q").target = NSApp
         appItem.submenu = appMenu
         main.addItem(appItem)
 
         let fileItem = NSMenuItem()
-        let file = NSMenu(title: "文件")
+        let file = NSMenu(title: L("文件", "File"))
         let runItem = file.addItem(withTitle: L("安装并启动", "Install & Launch"), action: #selector(runFromMenu), keyEquivalent: "r")
         runItem.keyEquivalentModifierMask = [.command, .shift]
         runItem.target = self
+        let stopItem = file.addItem(withTitle: L("停止当前任务", "Stop Current Task"), action: #selector(stopCurrentTaskFromMenu), keyEquivalent: ".")
+        stopItem.target = self
         file.addItem(.separator())
-        file.addItem(withTitle: "关闭窗口", action: #selector(closeMainWindow), keyEquivalent: "w").target = self
+        let addProjectItem = file.addItem(withTitle: L("添加项目…", "Add Project…"), action: #selector(addProjectFromMenu), keyEquivalent: "o")
+        addProjectItem.target = self
+        file.addItem(.separator())
+        file.addItem(withTitle: L("关闭窗口", "Close Window"), action: #selector(closeMainWindow), keyEquivalent: "w").target = self
         fileItem.submenu = file
         main.addItem(fileItem)
 
         let editItem = NSMenuItem()
-        let edit = NSMenu(title: "编辑")
+        let edit = NSMenu(title: L("编辑", "Edit"))
+        edit.addItem(withTitle: L("撤销", "Undo"), action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = edit.addItem(withTitle: L("重做", "Redo"), action: Selector(("redo:")), keyEquivalent: "z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
         for (title, selector, key) in [
-            ("剪切", #selector(NSText.cut(_:)), "x"),
-            ("复制", #selector(NSText.copy(_:)), "c"),
-            ("粘贴", #selector(NSText.paste(_:)), "v"),
-            ("全选", #selector(NSText.selectAll(_:)), "a"),
+            (L("剪切", "Cut"), #selector(NSText.cut(_:)), "x"),
+            (L("复制", "Copy"), #selector(NSText.copy(_:)), "c"),
+            (L("粘贴", "Paste"), #selector(NSText.paste(_:)), "v"),
+            (L("全选", "Select All"), #selector(NSText.selectAll(_:)), "a"),
         ] {
             edit.addItem(withTitle: title, action: selector, keyEquivalent: key)
         }
         edit.addItem(.separator())
-        edit.addItem(withTitle: "查找日志…", action: #selector(findInLogs), keyEquivalent: "f").target = self
+        edit.addItem(withTitle: L("查找日志…", "Find in Logs…"), action: #selector(findInLogs), keyEquivalent: "f").target = self
+        edit.addItem(withTitle: L("清空输出 / 日志", "Clear Output / Logs"), action: #selector(clearCurrentOutputFromMenu), keyEquivalent: "k").target = self
         editItem.submenu = edit
         main.addItem(editItem)
+
         let viewItem = NSMenuItem()
-        let view = NSMenu(title: "显示")
+        let view = NSMenu(title: L("显示", "View"))
         for (index, page) in Page.sidebarLayout.flatMap({ $0.pages }).enumerated() {
             let shortcut = index < 9 ? String(index + 1) : ""
             let item = view.addItem(withTitle: page.title, action: #selector(openPageFromMenu(_:)), keyEquivalent: shortcut)
             item.target = self
             item.tag = page.rawValue
         }
+        view.addItem(.separator())
+        let prevPageItem = view.addItem(withTitle: L("上一页", "Previous Page"), action: #selector(selectPreviousPage), keyEquivalent: "[")
+        prevPageItem.keyEquivalentModifierMask = [.command, .shift]
+        prevPageItem.target = self
+        let nextPageItem = view.addItem(withTitle: L("下一页", "Next Page"), action: #selector(selectNextPage), keyEquivalent: "]")
+        nextPageItem.keyEquivalentModifierMask = [.command, .shift]
+        nextPageItem.target = self
         view.addItem(.separator())
         let toggleSidebarItem = view.addItem(withTitle: L("隐藏边栏", "Hide Sidebar"), action: #selector(toggleSidebar), keyEquivalent: "s")
         toggleSidebarItem.keyEquivalentModifierMask = [.command, .option]
@@ -217,18 +240,26 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             item.target = self
             item.tag = index
         }
+        appearanceMenu.addItem(.separator())
+        let toggleThemeItem = appearanceMenu.addItem(withTitle: L("切换浅色 / 深色", "Toggle Light / Dark"), action: #selector(toggleDarkModeFromMenu), keyEquivalent: "d")
+        toggleThemeItem.keyEquivalentModifierMask = [.command, .shift]
+        toggleThemeItem.target = self
         appearanceItem.submenu = appearanceMenu
         view.addItem(appearanceItem)
         view.addItem(.separator())
-        let refresh = view.addItem(withTitle: "刷新设备", action: #selector(refreshDevices), keyEquivalent: "r")
+        let refresh = view.addItem(withTitle: L("刷新设备", "Refresh Devices"), action: #selector(refreshDevices), keyEquivalent: "r")
         refresh.target = self
+        view.addItem(.separator())
+        let fullScreenItem = view.addItem(withTitle: L("进入全屏", "Enter Full Screen"), action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+        fullScreenItem.keyEquivalentModifierMask = [.command, .control]
         viewItem.submenu = view
         main.addItem(viewItem)
 
         let windowItem = NSMenuItem()
         let windowMenu = NSMenu(title: L("窗口", "Window"))
         windowMenu.addItem(withTitle: L("最小化", "Minimize"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
-        windowMenu.addItem(withTitle: L("缩放", "Zoom"), action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(withTitle: L("缩放", "Zoom"), action: #selector(zoomMainWindow), keyEquivalent: "").target = self
+        windowMenu.addItem(withTitle: L("恢复默认大小", "Reset Window Size"), action: #selector(resetWindowSize), keyEquivalent: "0").target = self
         windowMenu.addItem(.separator())
         windowMenu.addItem(withTitle: L("前置全部窗口", "Bring All to Front"), action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
         windowItem.submenu = windowMenu
@@ -239,10 +270,17 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
-        case #selector(closeMainWindow): return window?.isVisible == true
+        case #selector(closeMainWindow), #selector(zoomMainWindow), #selector(resetWindowSize):
+            return window?.isVisible == true
         case #selector(findInLogs): return canFindInLogs
         case #selector(refreshDevices): return !isRefreshingDevices
         case #selector(runFromMenu): return runButton?.isEnabled == true
+        case #selector(stopCurrentTaskFromMenu): return runner.isRunning || currentPage == .logs
+        case #selector(clearCurrentOutputFromMenu):
+            if currentPage == .logs { return true }
+            return !runner.isHidden && runner.canClearOutput
+        case #selector(selectPreviousPage), #selector(selectNextPage):
+            return window?.isVisible == true
         case #selector(toggleSidebar):
             menuItem.title = isSidebarHidden ? L("显示边栏", "Show Sidebar") : L("隐藏边栏", "Hide Sidebar")
             return window?.isVisible == true
@@ -269,6 +307,78 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             return NSPoint(x: root.bounds.midX, y: root.bounds.maxY - 24)
         }()
         applyTheme(theme, origin: origin, animated: true, showToast: true)
+    }
+
+    @objc private func toggleDarkModeFromMenu() {
+        let isCurrentlyDark = (window?.effectiveAppearance ?? NSApp.effectiveAppearance)
+            .bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let nextTheme: AppTheme = isCurrentlyDark ? .light : .dark
+        AppTheme.preference = nextTheme
+        let origin: NSPoint? = { () -> NSPoint? in
+            guard let root = window?.contentView else { return nil }
+            if currentPage == .settings, let center = themePicker?.selectedSegmentCenter(in: root) {
+                return center
+            }
+            return NSPoint(x: root.bounds.midX, y: root.bounds.maxY - 24)
+        }()
+        applyTheme(nextTheme, origin: origin, animated: true, showToast: true)
+    }
+
+    @objc private func stopCurrentTaskFromMenu() {
+        if runner.isRunning {
+            runner.terminate()
+        } else if currentPage == .logs {
+            logController.stopStreaming()
+        }
+    }
+
+    @objc private func clearCurrentOutputFromMenu() {
+        if currentPage == .logs {
+            logController.clearLogs()
+        } else if !runner.isHidden {
+            runner.clearOutput()
+        }
+    }
+
+    @objc private func addProjectFromMenu() {
+        if window?.isVisible != true { showWindow() }
+        pickAndAddProject()
+    }
+
+    @objc private func selectPreviousPage() {
+        stepSidebarPage(by: -1)
+    }
+
+    @objc private func selectNextPage() {
+        stepSidebarPage(by: 1)
+    }
+
+    private func stepSidebarPage(by delta: Int) {
+        let ordered = Page.sidebarLayout.flatMap(\.pages)
+        guard !ordered.isEmpty else { return }
+        let currentIdx = currentPage.flatMap { ordered.firstIndex(of: $0) } ?? 0
+        let nextIdx = (currentIdx + delta + ordered.count) % ordered.count
+        openPage(ordered[nextIdx])
+    }
+
+    @objc private func zoomMainWindow() {
+        window?.zoom(nil)
+    }
+
+    @objc private func resetWindowSize() {
+        guard let window else { return }
+        if window.styleMask.contains(.fullScreen) {
+            window.toggleFullScreen(nil)
+            return
+        }
+        let screenFrame = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let width = min(1040, screenFrame.width - 36)
+        let height = min(740, screenFrame.height - 48)
+        let origin = NSPoint(
+            x: screenFrame.midX - width / 2,
+            y: screenFrame.midY - height / 2
+        )
+        window.setFrame(NSRect(origin: origin, size: NSSize(width: width, height: height)), display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
     }
 
     @objc private func runFromMenu() {
@@ -348,7 +458,9 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         panel.titlebarAppearsTransparent = true
         panel.isMovableByWindowBackground = true
         panel.isReleasedWhenClosed = false
+        panel.collectionBehavior.insert(.fullScreenPrimary)
         panel.contentMinSize = NSSize(width: 880, height: 480)
+        panel.topBarHeightProvider = { [weak self] in max(64, self?.runBarView?.frame.height ?? 64) }
         panel.delegate = self
         window = panel
         runDevicePicker.prefersCompactMenu = width < 980
@@ -1995,6 +2107,9 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
 }
 
 private final class ToolboxWindow: NSWindow {
+    var topBarHeightProvider: (() -> CGFloat)?
+    private var consumedDoubleClickZoom = false
+
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         if CommandLine.arguments.contains("--snapshot-offscreen") {
             return frameRect
@@ -2003,17 +2118,34 @@ private final class ToolboxWindow: NSWindow {
     }
 
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .leftMouseDown,
-           event.clickCount == 2,
-           shouldZoomOnDoubleClick(at: event.locationInWindow) {
-            performZoom(nil)
+        if event.type == .leftMouseDown {
+            if event.clickCount == 2, shouldZoomOnDoubleClick(at: event.locationInWindow) {
+                consumedDoubleClickZoom = true
+                handleTitlebarDoubleClick()
+                return
+            }
+            consumedDoubleClickZoom = false
+        } else if event.type == .leftMouseUp, consumedDoubleClickZoom {
+            consumedDoubleClickZoom = false
             return
         }
         super.sendEvent(event)
     }
 
+    private func handleTitlebarDoubleClick() {
+        let action = UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick")
+        switch action {
+        case "Minimize":
+            miniaturize(nil)
+        case "None":
+            break
+        default:
+            zoom(nil)
+        }
+    }
+
     func shouldZoomOnDoubleClick(at point: NSPoint) -> Bool {
-        let titlebarHeight: CGFloat = 52
+        let titlebarHeight = max(64, topBarHeightProvider?() ?? 64)
         guard point.y >= frame.height - titlebarHeight, point.y <= frame.height else {
             return false
         }
@@ -2031,7 +2163,7 @@ private final class ToolboxWindow: NSWindow {
                 current = view.superview
                 continue
             }
-            if view is NSControl || view is NSTextView {
+            if view is NSControl || view is NSTextView || !view.mouseDownCanMoveWindow {
                 return false
             }
             current = view.superview

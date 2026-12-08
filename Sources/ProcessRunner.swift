@@ -402,7 +402,9 @@ final class ProcessRunner {
         storage.endEditing()
     }
 
-    private func clearOutput() {
+    var canClearOutput: Bool { clearButton.isEnabled }
+
+    func clearOutput() {
         outputView.string = ""
         hasRealOutput = false
         copyOutputButton.isEnabled = false
