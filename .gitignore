@@ -1,4 +1,6 @@
 /.DS_Store
+/.agents/
+/buglybin/
 /dist/
 /toolbox.local.plist
 /bugly.local.sh
