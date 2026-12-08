@@ -2,6 +2,10 @@
 
 [简体中文](CHANGELOG.md) | English | [Back to README](README.en.md)
 
+## 2026-12-08
+
+- **Dark / Light / System Theme Switcher & Radial Reveal Animation**: Added persistent Appearance Mode switching (**System / Light / Dark**) in Settings and **View → Appearance** with `--theme system|light|dark` CLI override support; switching themes plays a smooth radial circular reveal animation blooming from the clicked control (respecting macOS Reduce Motion); fixed Settings scroll container height constraint and refreshed bilingual demo GIFs.
+
 ## 2026-12-07
 
 - **Dark Mode, Native Material Layering & Menu Bar Polish**: Unlocked automatic Light/Dark appearance with layered macOS materials, adapting workbench accent colors and cards for Dark Mode, Reduce Transparency, and Increase Contrast; completed standard menu bar commands (`⇧⌘R` Install & Launch, `⌥⌘S` Hide/Show Sidebar, Minimize/Zoom/Bring All to Front) and added accessibility self-checks.

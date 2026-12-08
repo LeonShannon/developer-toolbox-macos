@@ -9,9 +9,9 @@ A lightweight native Swift/AppKit macOS menu bar & desktop utility (~40 MB idle 
 > [!NOTE]
 > The app itself is lightweight, while project builds still rely on your local toolchains and SDKs (Gradle / JDK / Android SDK or DevEco Studio / Hvigor).
 
-![Developer Toolbox English UI demo cycling through Build & Run, Device Logs, and Cache Cleanup](docs/images/demo-en.gif)
+![Developer Toolbox English UI demo featuring Light/Dark radial theme switch animation, Build & Run, Wireless Devices, Device Logs, and Cache Cleanup](docs/images/demo-en.gif)
 
-*Animated preview of the public English UI; devices shown at the top are demo entries.*
+*Animated preview of the public English UI (including Light/Dark theme transition); devices shown at the top are demo entries.*
 
 ---
 
@@ -22,7 +22,7 @@ A lightweight native Swift/AppKit macOS menu bar & desktop utility (~40 MB idle 
   - **Zero-Config Project Detection & Multi-Project Switching**: Click **Add Project…** to pick any Android (`gradlew` / `applicationId`) or HarmonyOS (`build-profile.json5` / `bundleName` / `mainElement`) repository—no manual plist editing required—and switch between multiple projects inline.
   - **Post-Build Idle Daemon Reaper**: Keeps Gradle / Hvigor daemons warm during frequent Debug iterations and automatically stops them when idle (15 min default, configurable in Settings), reclaims Release builds after 3 min, and trims oversized build logs while idle.
   - Build packages standalone, reveal the generated APK/HAP in Finder right from the output bar, or open Debug / Release / Mapping / Channel output folders (with optional Android channel repackaging).
-  - Supports macOS menu bar access, native **Dark Mode**, **window background opacity** control, and accessibility adaptations (Reduce Transparency, Increase Contrast, keyboard focus); toggle **Launch at Login**, **English / Chinese UI**, or optional HarmonyOS modules in Settings; use `⌘1`–`⌘8`, `⌥⌘S` (toggle sidebar), and `⌘R` shortcuts, with automatic subprocess cleanup on quit.
+  - Supports macOS menu bar access, **Appearance Mode switching (System / Light / Dark with radial circular reveal animation)**, **window background opacity** control, and accessibility adaptations (Reduce Motion, Reduce Transparency, Increase Contrast, keyboard focus); switch themes anytime in Settings or **View → Appearance**, and toggle **Launch at Login**, **English / Chinese UI**, or optional HarmonyOS modules in Settings; use `⌘1`–`⌘8`, `⌥⌘S` (toggle sidebar), and `⌘R` shortcuts, with automatic subprocess cleanup on quit.
 - **Build Output & Copy Errors for AI**
   - The bottom **Build Output / Execution Output** panel automatically fills remaining vertical space, supporting live streaming, task cancellation, full-output copy (with non-blocking toast feedback), and clear.
   - Automatically highlights error lines on failure, jumps to the first error, and offers one-click **Copy for AI** (bundling task metadata, exit code, error summary, and trailing output context).
@@ -187,11 +187,11 @@ In macOS Keychain Access, create a password item in the login keychain. Set the 
 
 ## Changelog
 
+- **2026-12-08** · **Dark / Light / System Theme Switcher & Radial Transition**: Added Appearance Mode switching (**System / Light / Dark**) in Settings and **View → Appearance** with a smooth radial circular reveal animation blooming from the clicked control (respecting Reduce Motion), plus refreshed bilingual demo GIFs.
 - **2026-12-07** · **Dark Mode, Native Material Layering & Accessibility Polish**: Unlocked automatic Light/Dark appearance with Reduce Transparency and Increase Contrast support; completed macOS menu bar commands (`⇧⌘R` Install & Launch, `⌥⌘S` Hide/Show Sidebar); added full keyboard focus, accessibility actions, and hover-to-pause stacked toasts.
 - **2026-12-07** · **Native Micro-Interaction Library & Slide-to-Confirm Cleanup**: Introduced native AppKit spinner rings, magnetic segmented controls, slide-to-confirm, wake sliders, fluid toggles, and stacked toasts; upgraded cleanup confirmation to slide-to-confirm with non-blocking copy toasts, unified card design tokens, and optimized idle log load & config caching.
 - **2026-12-07** · **Post-Build Idle Reaper & Build/Cleanup Performance**: Added `BuildReaper` to keep Debug daemons warm and automatically stop idle Gradle/Hvigor daemons (15 min Debug / 3 min Release) with generation race-guards and idle log trimming; sped up artifact cleanup via reverse Git checks, streaming summaries, dynamic scanning, and running-process warnings.
 - **2026-12-04** · **Android & HarmonyOS Wireless Device Management**: Added the **Wireless Devices** page supporting Android mDNS LAN discovery, wireless pairing/connection, and HarmonyOS `hdc` wireless debugging (USB-to-Wi-Fi switch, manual `IP:port`, quick IP pre-fill for changing ports, and unauthorized prompts).
-- **2026-12-04** · **Build Memory/Signing Tuning & Window Opacity**: Switched Android/HarmonyOS Release builds to non-daemon processes with mode-aware heap limits, used debug signing for HarmonyOS Release device installs (release signing for standalone builds only), and added a window background opacity setting.
 
 For the full history, see [CHANGELOG.en.md](CHANGELOG.en.md).
 
