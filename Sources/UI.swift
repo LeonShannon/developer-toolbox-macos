@@ -799,3 +799,60 @@ extension NSStackView {
         view.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -edgeInsets.right).isActive = true
     }
 }
+
+/// 应用外观主题：跟随系统、浅色或深色，支持持久化与 `--theme` 命令行覆盖。
+enum AppTheme: String, CaseIterable {
+    case system
+    case light
+    case dark
+
+    private static let key = "toolboxAppearanceMode"
+
+    static var preference: AppTheme {
+        get {
+            if let raw = UserDefaults.standard.string(forKey: key),
+               let value = AppTheme(rawValue: raw) {
+                return value
+            }
+            return .system
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: key)
+        }
+    }
+
+    static var effective: AppTheme {
+        if let idx = CommandLine.arguments.firstIndex(of: "--theme"),
+           idx + 1 < CommandLine.arguments.count {
+            let arg = CommandLine.arguments[idx + 1].lowercased()
+            if arg == "dark" { return .dark }
+            if arg == "light" { return .light }
+            if arg == "system" || arg == "auto" { return .system }
+        }
+        return preference
+    }
+
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+
+    var localizedTitle: String {
+        switch self {
+        case .system: return L("跟随系统", "System")
+        case .light: return L("浅色", "Light")
+        case .dark: return L("深色", "Dark")
+        }
+    }
+
+    var toastMessage: String {
+        switch self {
+        case .system: return L("外观已设为跟随系统", "Appearance set to System")
+        case .light: return L("已切换为浅色主题", "Switched to Light theme")
+        case .dark: return L("已切换为深色主题", "Switched to Dark theme")
+        }
+    }
+}

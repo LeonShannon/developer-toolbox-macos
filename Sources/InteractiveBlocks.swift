@@ -269,6 +269,19 @@ final class MagneticSegmentedControl: NSView {
         layoutThumb(animated: false)
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            updateColors()
+        }
+    }
+
+    func selectedSegmentCenter(in targetView: NSView) -> NSPoint? {
+        guard buttons.indices.contains(selectedSegment) else { return nil }
+        let button = buttons[selectedSegment]
+        return button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: targetView)
+    }
+
     override func layout() {
         super.layout()
         stack.layoutSubtreeIfNeeded()

@@ -63,15 +63,19 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     private let backgroundOpacityKey = "backgroundTintPercent"
     private let backgroundOpacityLabel = UI.note("")
     private var backgroundOpacitySlider: WakeSlider?
+    private var themePicker: MagneticSegmentedControl?
+    private var themeTransitionOverlay: NSView?
     private var sidebarRail: NSView?
     private var sidebarWidthConstraint: NSLayoutConstraint?
     private var runBarView: NSStackView?
     private var isSidebarHidden = false
     private var accessibilityObserver: NSObjectProtocol?
+    private var systemThemeObserver: NSObjectProtocol?
 
     // MARK: - 生命周期
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.appearance = AppTheme.effective.nsAppearance
         installMenu()
         statusItem.button?.image = NSImage(systemSymbolName: "terminal", accessibilityDescription: "开发工具箱")
         statusItem.button?.toolTip = "开发工具箱"
@@ -98,6 +102,16 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             queue: .main
         ) { [weak self] _ in
             self?.refreshAccessibilityAppearance()
+        }
+        systemThemeObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard AppTheme.effective == .system else { return }
+            DispatchQueue.main.async {
+                self?.refreshAccessibilityAppearance()
+            }
         }
 
         if CommandLine.arguments.contains("--check-login") {
@@ -131,6 +145,10 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         if let observer = accessibilityObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
             accessibilityObserver = nil
+        }
+        if let observer = systemThemeObserver {
+            DistributedNotificationCenter.default().removeObserver(observer)
+            systemThemeObserver = nil
         }
         buildReaper.cancelAll()
         ToolboxProcesses.shutDown()
@@ -192,6 +210,15 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         let toggleSidebarItem = view.addItem(withTitle: L("隐藏边栏", "Hide Sidebar"), action: #selector(toggleSidebar), keyEquivalent: "s")
         toggleSidebarItem.keyEquivalentModifierMask = [.command, .option]
         toggleSidebarItem.target = self
+        let appearanceItem = NSMenuItem(title: L("外观", "Appearance"), action: nil, keyEquivalent: "")
+        let appearanceMenu = NSMenu(title: L("外观", "Appearance"))
+        for (index, theme) in AppTheme.allCases.enumerated() {
+            let item = appearanceMenu.addItem(withTitle: theme.localizedTitle, action: #selector(selectThemeFromMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = index
+        }
+        appearanceItem.submenu = appearanceMenu
+        view.addItem(appearanceItem)
         view.addItem(.separator())
         let refresh = view.addItem(withTitle: "刷新设备", action: #selector(refreshDevices), keyEquivalent: "r")
         refresh.target = self
@@ -222,8 +249,26 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         case #selector(openPageFromMenu(_:)):
             menuItem.state = currentPage?.rawValue == menuItem.tag ? .on : .off
             return true
+        case #selector(selectThemeFromMenu(_:)):
+            let active = AppTheme.allCases.indices.contains(menuItem.tag) && AppTheme.effective == AppTheme.allCases[menuItem.tag]
+            menuItem.state = active ? .on : .off
+            return true
         default: return true
         }
+    }
+
+    @objc private func selectThemeFromMenu(_ item: NSMenuItem) {
+        guard AppTheme.allCases.indices.contains(item.tag) else { return }
+        let theme = AppTheme.allCases[item.tag]
+        AppTheme.preference = theme
+        let origin: NSPoint? = { () -> NSPoint? in
+            guard let root = window?.contentView else { return nil }
+            if currentPage == .settings, let center = themePicker?.selectedSegmentCenter(in: root) {
+                return center
+            }
+            return NSPoint(x: root.bounds.midX, y: root.bounds.maxY - 24)
+        }()
+        applyTheme(theme, origin: origin, animated: true, showToast: true)
     }
 
     @objc private func runFromMenu() {
@@ -664,9 +709,11 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         case .logs:
             break
         }
-        let compactHeight = scroll.heightAnchor.constraint(equalTo: document.heightAnchor)
-        compactHeight.priority = .defaultHigh
-        compactHeight.isActive = true
+        if page != .settings {
+            let compactHeight = scroll.heightAnchor.constraint(equalTo: document.heightAnchor)
+            compactHeight.priority = .init(490)
+            compactHeight.isActive = true
+        }
         return scroll
     }
 
@@ -1027,7 +1074,21 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         let card = Card(spacing: 12)
         card.addFullWidth(UI.cardHeader(symbol: "globe",
                                         title: L("偏好设置", "Preferences"),
-                                        detail: L("调整窗口外观、动效手感、界面语言（重启后生效）和平台模块。", "Adjust window appearance, sidebar motion, language (relaunch to apply), and platform modules.")))
+                                        detail: L("调整外观主题、动效手感、界面语言（重启后生效）和平台模块。", "Adjust appearance theme, sidebar motion, language (relaunch to apply), and platform modules.")))
+        let themePicker = MagneticSegmentedControl(
+            labels: AppTheme.allCases.map(\.localizedTitle),
+            selected: AppTheme.allCases.firstIndex(of: AppTheme.effective) ?? 0
+        ) { [weak self] index in
+            guard let self, AppTheme.allCases.indices.contains(index) else { return }
+            let theme = AppTheme.allCases[index]
+            AppTheme.preference = theme
+            let origin = self.window?.contentView.flatMap { self.themePicker?.selectedSegmentCenter(in: $0) }
+            self.applyTheme(theme, origin: origin, animated: true, showToast: true)
+        }
+        themePicker.selectedSegmentBezelColor = UI.workbenchAccent
+        self.themePicker = themePicker
+        card.addFullWidth(settingsRow(L("外观模式", "Appearance"), control: themePicker))
+
         let opacityTitle = L("磨砂底色不透明度", "Frosted background opacity")
         let initialOpacity = UserDefaults.standard.double(forKey: backgroundOpacityKey)
         let opacity = WakeSlider(value: initialOpacity, minValue: 0, maxValue: 100) { [weak self] value in
@@ -1137,6 +1198,145 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         backgroundTint.alphaValue = reduceTransparency ? 1.0 : CGFloat(percent / 100)
         backgroundOpacityLabel.stringValue = reduceTransparency ? L("实底", "Solid") : "\(Int(percent))%"
+    }
+
+    private func applyTheme(_ theme: AppTheme, origin: NSPoint? = nil, animated: Bool = true, showToast: Bool = false) {
+        let root = window?.contentView
+        let oldAppearance = window?.effectiveAppearance ?? NSApp.effectiveAppearance
+        let oldIsDark = oldAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let canAnimate = animated
+            && window?.isVisible == true
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            && !CommandLine.arguments.contains("--check")
+            && !CommandLine.arguments.contains("--snapshot")
+
+        let snapshot: CGImage? = (canAnimate && root != nil)
+            ? captureThemeSnapshot(of: root!, appearance: oldAppearance)
+            : nil
+
+        NSApp.appearance = theme.nsAppearance
+        window?.appearance = nil
+        if let idx = AppTheme.allCases.firstIndex(of: theme), themePicker?.selectedSegment != idx {
+            themePicker?.selectedSegment = idx
+        }
+        refreshAccessibilityAppearance()
+        sidebar.viewDidChangeEffectiveAppearance()
+
+        let newAppearance = window?.effectiveAppearance ?? NSApp.effectiveAppearance
+        let newIsDark = newAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        if let snapshot, let root, oldIsDark != newIsDark {
+            playThemeTransition(from: snapshot, in: root, origin: origin)
+        }
+        if showToast {
+            ToastCenter.shared.show(theme.toastMessage, style: .info)
+        }
+    }
+
+    private func captureThemeSnapshot(of contentView: NSView, appearance: NSAppearance) -> CGImage? {
+        let bounds = contentView.bounds
+        guard bounds.width > 1, bounds.height > 1 else { return nil }
+        let scale = window?.backingScaleFactor ?? 2.0
+        let pixelW = max(1, Int((bounds.width * scale).rounded()))
+        let pixelH = max(1, Int((bounds.height * scale).rounded()))
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelW,
+            pixelsHigh: pixelH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return nil }
+        rep.size = bounds.size
+
+        var fillColor = NSColor.windowBackgroundColor
+        appearance.performAsCurrentDrawingAppearance {
+            fillColor = NSColor.windowBackgroundColor.usingColorSpace(.deviceRGB) ?? .windowBackgroundColor
+        }
+        if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = ctx
+            fillColor.setFill()
+            bounds.fill()
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        contentView.cacheDisplay(in: bounds, to: rep)
+        return rep.cgImage
+    }
+
+    private func playThemeTransition(from snapshot: CGImage, in root: NSView, origin: NSPoint?) {
+        themeTransitionOverlay?.removeFromSuperview()
+        themeTransitionOverlay = nil
+
+        let overlay = NSView(frame: root.bounds)
+        overlay.autoresizingMask = [.width, .height]
+        overlay.wantsLayer = true
+        guard let overlayLayer = overlay.layer else { return }
+        overlayLayer.contents = snapshot
+        overlayLayer.contentsGravity = .resize
+        overlayLayer.zPosition = 900
+
+        let bounds = root.bounds
+        let center = origin ?? NSPoint(x: bounds.midX, y: bounds.midY)
+        let corners = [
+            NSPoint(x: bounds.minX, y: bounds.minY),
+            NSPoint(x: bounds.maxX, y: bounds.minY),
+            NSPoint(x: bounds.minX, y: bounds.maxY),
+            NSPoint(x: bounds.maxX, y: bounds.maxY),
+        ]
+        let maxRadius = (corners.map { hypot($0.x - center.x, $0.y - center.y) }.max() ?? max(bounds.width, bounds.height)) + 16
+
+        func cutoutPath(radius: CGFloat) -> CGPath {
+            let path = CGMutablePath()
+            path.addRect(bounds)
+            let circleRect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+            path.addEllipse(in: circleRect)
+            return path
+        }
+
+        let startPath = cutoutPath(radius: 6)
+        let endPath = cutoutPath(radius: maxRadius)
+
+        let maskLayer = CAShapeLayer()
+        maskLayer.frame = bounds
+        maskLayer.fillRule = .evenOdd
+        maskLayer.fillColor = NSColor.white.cgColor
+        maskLayer.path = endPath
+        overlayLayer.mask = maskLayer
+
+        root.addSubview(overlay)
+        themeTransitionOverlay = overlay
+
+        let duration: CFTimeInterval = 0.42
+        let timing = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self, weak overlay] in
+            guard let overlay else { return }
+            overlay.removeFromSuperview()
+            if self?.themeTransitionOverlay === overlay {
+                self?.themeTransitionOverlay = nil
+            }
+        }
+
+        let pathAnim = CABasicAnimation(keyPath: "path")
+        pathAnim.fromValue = startPath
+        pathAnim.toValue = endPath
+        pathAnim.duration = duration
+        pathAnim.timingFunction = timing
+        maskLayer.add(pathAnim, forKey: "themeRevealPath")
+
+        let fadeAnim = CAKeyframeAnimation(keyPath: "opacity")
+        fadeAnim.values = [1.0, 1.0, 0.0]
+        fadeAnim.keyTimes = [0.0, 0.72, 1.0]
+        fadeAnim.duration = duration
+        fadeAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        overlayLayer.opacity = 0
+        overlayLayer.add(fadeAnim, forKey: "themeRevealFade")
+        CATransaction.commit()
     }
 
     private func refreshAccessibilityAppearance() {
@@ -1370,6 +1570,24 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         }
         opacity.doubleValue = UserDefaults.standard.double(forKey: backgroundOpacityKey)
         applyBackgroundOpacity(opacity.doubleValue)
+
+        // 深色 / 浅色 / 跟随系统主题切换自检
+        applyTheme(.dark, animated: false, showToast: false)
+        guard NSApp.appearance?.name == .darkAqua else {
+            print("深色主题切换自检失败")
+            exit(1)
+        }
+        applyTheme(.light, animated: false, showToast: false)
+        guard NSApp.appearance?.name == .aqua else {
+            print("浅色主题切换自检失败")
+            exit(1)
+        }
+        applyTheme(.system, animated: false, showToast: false)
+        guard NSApp.appearance == nil else {
+            print("跟随系统主题切换自检失败")
+            exit(1)
+        }
+        applyTheme(AppTheme.effective, animated: false, showToast: false)
 
         // 交互组件与无障碍键盘操作自检
         guard opacity.acceptsFirstResponder, opacity.accessibilityRole() == .slider else {
@@ -1696,15 +1914,29 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     private func runSnapshot(to directory: URL) {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         showWindow()
-        if CommandLine.arguments.contains("--snapshot-minimum"), let window {
-            window.setContentSize(window.contentMinSize)
+        if let window {
+            if CommandLine.arguments.contains("--snapshot-minimum") {
+                window.setContentSize(window.contentMinSize)
+                runDevicePicker.prefersCompactMenu = true
+            } else {
+                window.setContentSize(NSSize(width: 1040, height: 740))
+                runDevicePicker.prefersCompactMenu = false
+            }
         }
         setDevices([
             Device(platform: .android, serial: "emulator-5554", label: "Android Pixel 8 (emulator-5554)"),
             Device(platform: .harmony, serial: "demo-harmony", label: L("鸿蒙演示设备", "HarmonyOS Demo")),
         ])
+        let resetScroll: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.sidebar.scrollRowToVisible(0)
+            if let scroll = self.tabs.selectedTabViewItem?.view as? NSScrollView {
+                scroll.contentView.scroll(to: .zero)
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+        }
         // 缓存视图无法还原窗口合成器绘制的玻璃。只采集本进程的工具箱窗口。
-        if #available(macOS 14.4, *), let window {
+        if #available(macOS 14.4, *), let window, !CommandLine.arguments.contains("--snapshot-offscreen") {
             Task { @MainActor in
                 do {
                     let content = try await SCShareableContent.currentProcess
@@ -1721,6 +1953,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
                     for page in Page.allCases {
                         self.selectPage(page)
                         window.contentView?.layoutSubtreeIfNeeded()
+                        resetScroll()
                         try await Task.sleep(nanoseconds: 220_000_000)
                         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
                         guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { exit(1) }
@@ -1734,11 +1967,24 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             }
             return
         }
+        let appearance = window?.effectiveAppearance ?? NSApp.effectiveAppearance
+        var bgColor = NSColor.windowBackgroundColor
+        appearance.performAsCurrentDrawingAppearance {
+            bgColor = NSColor.windowBackgroundColor.usingColorSpace(.deviceRGB) ?? .windowBackgroundColor
+        }
         for page in Page.allCases {
             selectPage(page)
             window?.contentView?.layoutSubtreeIfNeeded()
+            resetScroll()
             guard let target = window?.contentView?.superview ?? window?.contentView,
                   let rep = target.bitmapImageRepForCachingDisplay(in: target.bounds) else { continue }
+            if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = ctx
+                bgColor.setFill()
+                target.bounds.fill()
+                NSGraphicsContext.restoreGraphicsState()
+            }
             target.cacheDisplay(in: target.bounds, to: rep)
             if let png = rep.representation(using: .png, properties: [:]) {
                 try? png.write(to: directory.appendingPathComponent("page-\(page.rawValue)-\(page).png"))
@@ -1749,6 +1995,13 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
 }
 
 private final class ToolboxWindow: NSWindow {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        if CommandLine.arguments.contains("--snapshot-offscreen") {
+            return frameRect
+        }
+        return super.constrainFrameRect(frameRect, to: screen)
+    }
+
     override func sendEvent(_ event: NSEvent) {
         if event.type == .leftMouseDown,
            event.clickCount == 2,
@@ -1869,24 +2122,26 @@ private final class AnimatedSidebarTableView: NSTableView {
     }
 
     private func updateIndicatorColors() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        switch motionStyle {
-        case .magnetic:
-            selectionPillLayer.backgroundColor = UI.workbenchAccent.withAlphaComponent(isDark ? 0.17 : 0.13).cgColor
-            selectionPillLayer.borderWidth = 0.75
-            selectionPillLayer.borderColor = UI.workbenchAccent.withAlphaComponent(isDark ? 0.30 : 0.22).cgColor
-            accentBarLayer.backgroundColor = UI.workbenchAccent.cgColor
-            accentBarLayer.opacity = 1
-        case .minimal:
-            selectionPillLayer.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.11 : 0.075).cgColor
-            selectionPillLayer.borderWidth = 0
-            selectionPillLayer.borderColor = nil
-            accentBarLayer.opacity = 0
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            switch motionStyle {
+            case .magnetic:
+                selectionPillLayer.backgroundColor = UI.workbenchAccent.withAlphaComponent(isDark ? 0.17 : 0.13).cgColor
+                selectionPillLayer.borderWidth = 0.75
+                selectionPillLayer.borderColor = UI.workbenchAccent.withAlphaComponent(isDark ? 0.30 : 0.22).cgColor
+                accentBarLayer.backgroundColor = UI.workbenchAccent.cgColor
+                accentBarLayer.opacity = 1
+            case .minimal:
+                selectionPillLayer.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.11 : 0.075).cgColor
+                selectionPillLayer.borderWidth = 0
+                selectionPillLayer.borderColor = nil
+                accentBarLayer.opacity = 0
+            }
+            hoverPillLayer.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.065 : 0.045).cgColor
+            CATransaction.commit()
         }
-        hoverPillLayer.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.065 : 0.045).cgColor
-        CATransaction.commit()
     }
 
     override func viewDidChangeEffectiveAppearance() {

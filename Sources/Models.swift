@@ -48,6 +48,7 @@ enum ToolboxConfig {
     private static var cachedDict: [String: Any] = [:]
 
     static func loadDictionary() -> [String: Any] {
+        if CommandLine.arguments.contains("--snapshot") { return [:] }
         let url = activeConfigURL
         let path = url.path
         let attrs = try? FileManager.default.attributesOfItem(atPath: path)
@@ -140,6 +141,7 @@ enum ProjectStore {
     }
 
     private static func loadStorage() -> Storage {
+        if CommandLine.arguments.contains("--snapshot") { return Storage() }
         var storage = (try? Data(contentsOf: storeURL))
             .flatMap { try? JSONDecoder().decode(Storage.self, from: $0) } ?? Storage()
 
