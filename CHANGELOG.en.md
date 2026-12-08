@@ -4,6 +4,7 @@
 
 ## 2026-12-08
 
+- **Titlebar Double-Click Zoom & Common macOS Shortcuts**: Fixed double-clicking the top bar failing to zoom/restore (prevented paired `mouseUp` double-toggle with native titlebar, matched full run-bar height, and excluded non-draggable controls); localized all menu bar items and added common macOS shortcuts (`⌃⌘F` Full Screen, `⌘.` Stop Task, `⌘K` Clear Output/Logs, `⌘O` Add Project, `⇧⌘[`/`⇧⌘]` Previous/Next Page, `⇧⌘D` Toggle Light/Dark, `⌘0` Reset Window Size, `⌘Z`/`⇧⌘Z` Undo/Redo, `⌥⌘H` Hide Others).
 - **Dark / Light / System Theme Switcher & Radial Reveal Animation**: Added persistent Appearance Mode switching (**System / Light / Dark**) in Settings and **View → Appearance** with `--theme system|light|dark` CLI override support; switching themes plays a smooth radial circular reveal animation blooming from the clicked control (respecting macOS Reduce Motion); fixed Settings scroll container height constraint and refreshed bilingual demo GIFs.
 
 ## 2026-12-07
