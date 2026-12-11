@@ -16,7 +16,8 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
 
     private let scriptsDirectory = Bundle.main.bundleURL.deletingLastPathComponent()
     private let loginService = SMAppService.mainApp
-    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private var connectedDeviceCount = 0
 
     private var window: NSWindow?
     private let sidebar = AnimatedSidebarTableView()
@@ -58,6 +59,14 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     private var screenshotCaptureButton: ActionButton?
     private var loginButton: LiquidToggle?
     private var loginStatusLabel: NSTextField?
+    private var menuBarPreviewStrip: MenuBarPreviewStrip?
+    private var menuBarShowMainToggle: LiquidToggle?
+    private var menuBarIconPicker: MenuBarIconPickerView?
+    private var menuBarClickActionPicker: MagneticSegmentedControl?
+    private var menuBarClickHintLabel: NSTextField?
+    private var menuBarStatusBadgePicker: MagneticSegmentedControl?
+    private var menuBarHealthToggle: LiquidToggle?
+    private var isSyncingMenuBarControls = false
     private let frostedBackground = NSVisualEffectView()
     private let contentBackground = NSVisualEffectView()
     private let backgroundTint = NSBox()
@@ -78,16 +87,22 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = AppTheme.effective.nsAppearance
         installMenu()
-        statusItem.button?.image = NSImage(systemSymbolName: "terminal", accessibilityDescription: "开发工具箱")
-        statusItem.button?.toolTip = "开发工具箱"
-        statusItem.button?.target = self
-        statusItem.button?.action = #selector(showWindow)
+        if let button = statusItem.button {
+            button.target = self
+            button.action = #selector(handleStatusItemClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+        updateStatusBarAppearance()
 
         runner.onStateChange = { [weak self] in
             self?.updateRunButton()
             self?.updateRunnerVisibility()
+            self?.updateStatusBarAppearance()
         }
         healthController.onOpenHealthPage = { [weak self] in self?.openPage(.health) }
+        healthController.onSettingsChanged = { [weak self] _ in
+            self?.syncMenuBarSettingsUI()
+        }
         healthController.start()
 
         runner.onProcessFinished = { [weak self] _ in
@@ -729,7 +744,10 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         if changedPage {
             UI.revealPage(tabs, direction: SidebarMotionPreferences.directionalTransition ? direction : 0)
         }
-        if page == .settings { updateLoginControls() }
+        if page == .settings {
+            updateLoginControls()
+            syncMenuBarSettingsUI()
+        }
         if page == .health { healthController.refreshUI() }
         if page == .wireless && !CommandLine.arguments.contains("--check") && !CommandLine.arguments.contains("--snapshot") {
             wirelessController.scanWirelessDevices()
@@ -828,6 +846,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             stack.addFullWidth(makeUploadCard())
         case .settings:
             stack.addFullWidth(makeSettingsLoginCard())
+            stack.addFullWidth(makeSettingsMenuBarCard())
             stack.addFullWidth(makeSettingsPreferencesCard())
             stack.addFullWidth(makeSettingsInfoCard())
         case .logs:
@@ -1087,6 +1106,255 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         loginStatusLabel = status
         card.addFullWidth(UI.hstack([login, UI.spacer(), status], spacing: 10))
         return card
+    }
+
+    private func makeSettingsMenuBarCard() -> Card {
+        let card = Card(spacing: 12)
+        card.addFullWidth(UI.cardHeader(
+            symbol: "menubar.rectangle",
+            title: L("菜单栏", "Menu Bar"),
+            detail: L("自定义顶部菜单栏图标样式、点击行为与实时状态显示，更改立即生效。", "Customize the menu bar icon, click action, and live status display in real time.")
+        ))
+
+        let preview = MenuBarPreviewStrip()
+        menuBarPreviewStrip = preview
+        card.addFullWidth(preview)
+
+        let showMainToggle = LiquidToggle(
+            title: L("在菜单栏显示工具箱图标", "Show Developer Toolbox icon in menu bar"),
+            isOn: MenuBarPreferences.showMainItem,
+            trailingSwitch: true
+        ) { [weak self] isOn in
+            guard let self, !self.isSyncingMenuBarControls else { return }
+            MenuBarPreferences.showMainItem = isOn
+            self.updateStatusBarAppearance()
+            self.syncMenuBarSettingsUI()
+            ToastCenter.shared.show(
+                isOn ? L("已显示菜单栏图标", "Menu bar icon shown") : L("已隐藏菜单栏图标", "Menu bar icon hidden"),
+                detail: isOn ? nil : L("仍可通过程序坞或 ⌘Tab 呼出主窗口", "You can still reopen the window from the Dock or ⌘Tab"),
+                style: .info
+            )
+        }
+        showMainToggle.bezelColor = UI.workbenchAccent
+        menuBarShowMainToggle = showMainToggle
+        card.addFullWidth(showMainToggle)
+
+        let iconPicker = MenuBarIconPickerView(selected: MenuBarPreferences.iconStyle) { [weak self] style in
+            guard let self, !self.isSyncingMenuBarControls else { return }
+            MenuBarPreferences.iconStyle = style
+            self.updateStatusBarAppearance()
+            self.syncMenuBarSettingsUI()
+        }
+        menuBarIconPicker = iconPicker
+        card.addFullWidth(settingsRow(L("图标样式", "Icon style"), control: iconPicker))
+
+        let clickPicker = MagneticSegmentedControl(
+            labels: MenuBarClickAction.allCases.map(\.localizedTitle),
+            selected: MenuBarClickAction.allCases.firstIndex(of: MenuBarPreferences.clickAction) ?? 0
+        ) { [weak self] index in
+            guard let self, !self.isSyncingMenuBarControls, MenuBarClickAction.allCases.indices.contains(index) else { return }
+            MenuBarPreferences.clickAction = MenuBarClickAction.allCases[index]
+            self.syncMenuBarSettingsUI()
+        }
+        clickPicker.selectedSegmentBezelColor = UI.workbenchAccent
+        menuBarClickActionPicker = clickPicker
+        card.addFullWidth(settingsRow(L("左键点击行为", "Left-click action"), control: clickPicker))
+
+        let clickHint = UI.note(MenuBarPreferences.clickAction.localizedHint, size: 11.5)
+        menuBarClickHintLabel = clickHint
+        card.addFullWidth(clickHint)
+
+        let badgePicker = MagneticSegmentedControl(
+            labels: MenuBarStatusBadge.allCases.map(\.localizedTitle),
+            selected: MenuBarStatusBadge.allCases.firstIndex(of: MenuBarPreferences.statusBadge) ?? 0
+        ) { [weak self] index in
+            guard let self, !self.isSyncingMenuBarControls, MenuBarStatusBadge.allCases.indices.contains(index) else { return }
+            MenuBarPreferences.statusBadge = MenuBarStatusBadge.allCases[index]
+            self.updateStatusBarAppearance()
+            self.syncMenuBarSettingsUI()
+        }
+        badgePicker.selectedSegmentBezelColor = UI.workbenchAccent
+        menuBarStatusBadgePicker = badgePicker
+        card.addFullWidth(settingsRow(L("图标旁状态显示", "Status beside icon"), control: badgePicker))
+
+        card.addFullWidth(UI.separator())
+
+        let healthMenuToggle = LiquidToggle(
+            title: L("在菜单栏显示健康助手倒计时", "Show Wellness countdown in menu bar"),
+            isOn: healthController.settings.showMenuBarItem,
+            trailingSwitch: true
+        ) { [weak self] isOn in
+            guard let self, !self.isSyncingMenuBarControls else { return }
+            self.healthController.updateSettings { $0.showMenuBarItem = isOn }
+            self.syncMenuBarSettingsUI()
+        }
+        healthMenuToggle.bezelColor = UI.workbenchAccent
+        menuBarHealthToggle = healthMenuToggle
+        card.addFullWidth(healthMenuToggle)
+
+        syncMenuBarSettingsUI()
+        return card
+    }
+
+    private func syncMenuBarSettingsUI() {
+        isSyncingMenuBarControls = true
+        defer { isSyncingMenuBarControls = false }
+
+        let showMain = MenuBarPreferences.showMainItem
+        let iconStyle = MenuBarPreferences.iconStyle
+        let clickAction = MenuBarPreferences.clickAction
+        let statusBadge = MenuBarPreferences.statusBadge
+        let healthSnap = healthController.snapshot()
+        let healthVisible = healthSnap.settings.isEnabled && healthSnap.settings.showMenuBarItem
+        let nextSec = min(healthSnap.eyeRemainingSeconds, healthSnap.standRemainingSeconds)
+        let healthCountdown = "\(max(1, Int(ceil(Double(nextSec) / 60.0))))m"
+
+        menuBarShowMainToggle?.state = showMain ? .on : .off
+        menuBarIconPicker?.selectedStyle = iconStyle
+        menuBarIconPicker?.isEnabled = showMain
+        if let idx = MenuBarClickAction.allCases.firstIndex(of: clickAction) {
+            menuBarClickActionPicker?.selectedSegment = idx
+        }
+        menuBarClickActionPicker?.isEnabled = showMain
+        menuBarClickHintLabel?.stringValue = clickAction.localizedHint
+        menuBarClickHintLabel?.alphaValue = showMain ? 1.0 : 0.55
+        if let idx = MenuBarStatusBadge.allCases.firstIndex(of: statusBadge) {
+            menuBarStatusBadgePicker?.selectedSegment = idx
+        }
+        menuBarStatusBadgePicker?.isEnabled = showMain
+
+        menuBarHealthToggle?.state = healthSnap.settings.showMenuBarItem ? .on : .off
+        menuBarHealthToggle?.isEnabled = healthSnap.settings.isEnabled
+
+        menuBarPreviewStrip?.update(
+            showMain: showMain,
+            iconStyle: iconStyle,
+            badge: statusBadge,
+            isRunning: runner.isRunning,
+            deviceCount: connectedDeviceCount,
+            showHealth: healthVisible,
+            healthCountdown: healthCountdown
+        )
+    }
+
+    private func updateStatusBarAppearance() {
+        let showMain = MenuBarPreferences.showMainItem
+        statusItem.isVisible = showMain
+        guard let button = statusItem.button else { return }
+        let style = MenuBarPreferences.iconStyle
+        let image = NSImage(systemSymbolName: style.symbolName, accessibilityDescription: L("开发工具箱", "Developer Toolbox"))
+        image?.isTemplate = true
+        button.image = image
+        button.imagePosition = .imageLeading
+        let title = MenuBarPreferences.statusTitle(isRunning: runner.isRunning, deviceCount: connectedDeviceCount)
+        button.title = title
+        if runner.isRunning {
+            button.toolTip = L("开发工具箱 · 任务执行中", "Developer Toolbox · Task Running")
+        } else if connectedDeviceCount > 0 {
+            button.toolTip = L("开发工具箱 · \(connectedDeviceCount) 台设备在线", "Developer Toolbox · \(connectedDeviceCount) device(s) connected")
+        } else {
+            button.toolTip = L("开发工具箱", "Developer Toolbox")
+        }
+        syncMenuBarSettingsUI()
+    }
+
+    @objc private func handleStatusItemClick(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        let isSecondary = event?.type == .rightMouseUp || (event?.modifierFlags.contains(.control) == true)
+        let shouldShowMenu: Bool
+        switch MenuBarPreferences.clickAction {
+        case .openWindow:
+            shouldShowMenu = isSecondary
+        case .showMenu:
+            shouldShowMenu = !isSecondary
+        }
+        if shouldShowMenu {
+            presentStatusBarQuickMenu()
+        } else {
+            showWindow()
+        }
+    }
+
+    private func presentStatusBarQuickMenu() {
+        let menu = buildStatusBarQuickMenu()
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil
+    }
+
+    private func buildStatusBarQuickMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let headerTitle: String
+        if runner.isRunning {
+            headerTitle = L("开发工具箱 · 任务执行中…", "Developer Toolbox · Running…")
+        } else if connectedDeviceCount > 0 {
+            headerTitle = L("开发工具箱 · \(connectedDeviceCount) 台设备在线", "Developer Toolbox · \(connectedDeviceCount) device(s) online")
+        } else {
+            headerTitle = L("开发工具箱 · 未连接设备", "Developer Toolbox · No devices")
+        }
+        let headerItem = NSMenuItem(title: headerTitle, action: nil, keyEquivalent: "")
+        headerItem.isEnabled = false
+        menu.addItem(headerItem)
+        menu.addItem(.separator())
+
+        let openItem = NSMenuItem(title: L("打开主窗口", "Open Main Window"), action: #selector(showWindow), keyEquivalent: "")
+        openItem.target = self
+        menu.addItem(openItem)
+        menu.addItem(.separator())
+
+        let runItem = NSMenuItem(title: L("安装并启动", "Install & Launch"), action: #selector(runFromMenu), keyEquivalent: "")
+        runItem.target = self
+        runItem.isEnabled = runButton?.isEnabled == true
+        menu.addItem(runItem)
+
+        let shotItem = NSMenuItem(title: L("快速截取当前设备屏幕", "Quick Screenshot"), action: #selector(quickScreenshotFromMenu), keyEquivalent: "")
+        shotItem.target = self
+        shotItem.isEnabled = runDevicePicker.selectedDevice != nil && !runner.isRunning
+        menu.addItem(shotItem)
+
+        let refreshItem = NSMenuItem(title: L("刷新设备", "Refresh Devices"), action: #selector(refreshDevices), keyEquivalent: "")
+        refreshItem.target = self
+        refreshItem.isEnabled = !isRefreshingDevices
+        menu.addItem(refreshItem)
+
+        menu.addItem(.separator())
+        for page in [Page.build, .screenshot, .logs, .wireless, .health] {
+            let item = NSMenuItem(title: page.localizedTitle, action: #selector(openPageFromMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = page.rawValue
+            item.state = (window?.isVisible == true && currentPage == page) ? .on : .off
+            menu.addItem(item)
+        }
+
+        menu.addItem(.separator())
+        let appearanceItem = NSMenuItem(title: L("外观", "Appearance"), action: nil, keyEquivalent: "")
+        let appearanceMenu = NSMenu()
+        for (index, theme) in AppTheme.allCases.enumerated() {
+            let item = appearanceMenu.addItem(withTitle: theme.localizedTitle, action: #selector(selectThemeFromMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = index
+            item.state = AppTheme.effective == theme ? .on : .off
+        }
+        appearanceItem.submenu = appearanceMenu
+        menu.addItem(appearanceItem)
+
+        let settingsItem = NSMenuItem(title: L("设置…", "Settings…"), action: #selector(showSettings), keyEquivalent: "")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(title: L("退出开发工具箱", "Quit Developer Toolbox"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        quitItem.target = NSApp
+        menu.addItem(quitItem)
+        return menu
+    }
+
+    @objc private func quickScreenshotFromMenu() {
+        guard let device = runDevicePicker.selectedDevice else { return }
+        openPage(.screenshot)
+        run(.screenshot, [device.platform.rawValue, device.serial])
     }
 
     private func makeSettingsInfoCard() -> Card {
@@ -1542,6 +1810,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
 
     private func setDevices(_ devices: [Device]?) {
         let list = devices ?? []
+        connectedDeviceCount = list.count
         let emptyTitle = devices == nil ? "读取设备失败" : "未发现已授权设备"
         logController.updateDevices(list, emptyTitle: emptyTitle)
         wirelessController.updateConnectedDevices(list)
@@ -1551,6 +1820,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
 
         screenshotDevicePicker?.reload(list, selected: screenshotDevicePicker?.selectedDevice, emptyTitle: emptyTitle)
         screenshotCaptureButton?.isEnabled = !list.isEmpty
+        updateStatusBarAppearance()
     }
 
     // MARK: - 登录项与弹窗
@@ -1634,8 +1904,22 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     }
 
     private func runSelfCheck() {
+        let savedShowMain = MenuBarPreferences.showMainItem
+        let savedIcon = MenuBarPreferences.iconStyle
+        let savedClick = MenuBarPreferences.clickAction
+        let savedBadge = MenuBarPreferences.statusBadge
+        MenuBarPreferences.showMainItem = true
+        MenuBarPreferences.clickAction = .openWindow
+        updateStatusBarAppearance()
+        defer {
+            MenuBarPreferences.showMainItem = savedShowMain
+            MenuBarPreferences.iconStyle = savedIcon
+            MenuBarPreferences.clickAction = savedClick
+            MenuBarPreferences.statusBadge = savedBadge
+            updateStatusBarAppearance()
+        }
         guard let statusButton = statusItem.button, statusItem.menu == nil,
-              statusButton.image != nil, statusButton.action == #selector(showWindow) else { exit(1) }
+              statusButton.image != nil, statusButton.action == #selector(handleStatusItemClick(_:)) else { exit(1) }
         statusButton.performClick(nil)
         guard Tool.allCases.map(scriptURL).allSatisfy({ FileManager.default.isExecutableFile(atPath: $0.path) }),
               NSApp.activationPolicy() == .regular,
@@ -1695,6 +1979,39 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         }
         opacity.doubleValue = UserDefaults.standard.double(forKey: backgroundOpacityKey)
         applyBackgroundOpacity(opacity.doubleValue)
+
+        // 菜单栏设置与快捷菜单自检
+        guard menuBarPreviewStrip != nil,
+              menuBarShowMainToggle != nil,
+              menuBarIconPicker != nil,
+              menuBarClickActionPicker != nil,
+              menuBarStatusBadgePicker != nil,
+              menuBarHealthToggle != nil else {
+            print("菜单栏设置卡片控件未初始化")
+            exit(1)
+        }
+        MenuBarPreferences.iconStyle = .toolbox
+        MenuBarPreferences.statusBadge = .deviceCount
+        connectedDeviceCount = 2
+        updateStatusBarAppearance()
+        guard statusItem.isVisible,
+              statusItem.button?.image != nil,
+              statusItem.button?.title == " 2",
+              buildStatusBarQuickMenu().items.count >= 10 else {
+            print("菜单栏样式与快捷菜单自检失败")
+            exit(1)
+        }
+        MenuBarPreferences.showMainItem = false
+        updateStatusBarAppearance()
+        guard !statusItem.isVisible, menuBarIconPicker?.isEnabled == false else {
+            print("菜单栏隐藏联动自检失败")
+            exit(1)
+        }
+        MenuBarPreferences.showMainItem = true
+        MenuBarPreferences.iconStyle = .terminal
+        MenuBarPreferences.statusBadge = .iconOnly
+        connectedDeviceCount = 0
+        updateStatusBarAppearance()
 
         // 深色 / 浅色 / 跟随系统主题切换自检
         applyTheme(.dark, animated: false, showToast: false)

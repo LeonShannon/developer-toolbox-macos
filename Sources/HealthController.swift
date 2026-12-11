@@ -187,6 +187,7 @@ final class HealthController: NSObject, NSMenuDelegate {
     private weak var headerControls: HealthHeaderControls?
 
     var onOpenHealthPage: (() -> Void)?
+    var onSettingsChanged: ((HealthSettings) -> Void)?
 
     private let isHeadlessTest: Bool
 
@@ -346,6 +347,7 @@ final class HealthController: NSObject, NSMenuDelegate {
         }
         syncTimerAndMenuBar()
         emitSnapshot(forceUI: true)
+        onSettingsChanged?(settings)
     }
 
     func togglePause(minutes: Int? = nil) {
