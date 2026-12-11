@@ -176,6 +176,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         }
         healthController.stop()
         buildReaper.cancelAll()
+        runner.terminate()
         ToolboxProcesses.shutDown()
     }
 
@@ -1828,6 +1829,12 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     }
 
     private func run(_ tool: Tool, _ arguments: [String], name: String? = nil) {
+        let displayName = name ?? tool.displayName(arguments: arguments)
+        if tool == .cleanup || tool == .gradleCleanup {
+            if !runner.isRunning { activeBuildContext = nil }
+            CleanupEngine.run(tool: tool, arguments: arguments, name: displayName, runner: runner)
+            return
+        }
         let url = scriptURL(tool)
         guard FileManager.default.isExecutableFile(atPath: url.path) else {
             showAlert("无法运行 \(tool.scriptName)", "请确认脚本存在且可执行。\n\(url.path)")
@@ -2264,6 +2271,10 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
 
         guard HealthController.runUnitSelfTest() else {
             print("健康助手自检失败")
+            exit(1)
+        }
+        guard CleanupEngine.runUnitSelfTest() else {
+            print("原生清理引擎自检失败")
             exit(1)
         }
 
