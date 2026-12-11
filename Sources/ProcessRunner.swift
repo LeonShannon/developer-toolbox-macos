@@ -29,7 +29,71 @@ final class ProcessRunner {
     ) { [weak self] in
         self?.finishConfirmation("CLEAN")
     }
+    final class NativeTaskContext {
+        private let lock = NSLock()
+        private var _cancelled = false
+        private var confirmationSemaphore: DispatchSemaphore?
+        private var confirmationResult = false
+        private let emitter: (String, Bool) -> Void
+        private let promptTrigger: (String) -> Void
+
+        init(emitter: @escaping (String, Bool) -> Void, promptTrigger: @escaping (String) -> Void) {
+            self.emitter = emitter
+            self.promptTrigger = promptTrigger
+        }
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return _cancelled
+        }
+
+        func cancel() {
+            lock.lock()
+            _cancelled = true
+            confirmationResult = false
+            let sem = confirmationSemaphore
+            confirmationSemaphore = nil
+            lock.unlock()
+            sem?.signal()
+        }
+
+        func resolveConfirmation(_ response: String?) {
+            lock.lock()
+            confirmationResult = (response == "CLEAN")
+            let sem = confirmationSemaphore
+            confirmationSemaphore = nil
+            lock.unlock()
+            sem?.signal()
+        }
+
+        func emit(_ text: String, isError: Bool = false) {
+            emitter(text, isError)
+        }
+
+        func waitForConfirmation(prompt: String) -> Bool {
+            lock.lock()
+            if _cancelled {
+                lock.unlock()
+                return false
+            }
+            let sem = DispatchSemaphore(value: 0)
+            confirmationSemaphore = sem
+            confirmationResult = false
+            lock.unlock()
+
+            promptTrigger(prompt)
+            sem.wait()
+
+            lock.lock()
+            let confirmed = !_cancelled && confirmationResult
+            lock.unlock()
+            return confirmed
+        }
+    }
+
     private var activeProcess: Process?
+    private var activeNativeTask: NativeTaskContext?
     private var confirmationInput: FileHandle?
     private var matchedErrorLines: [String] = []
     private var stderrLines: [String] = []
@@ -58,7 +122,7 @@ final class ProcessRunner {
     var onAlert: ((String, String) -> Void)?
     var onSelfTestCheck: (() -> Void)?
 
-    var isRunning: Bool { activeProcess != nil }
+    var isRunning: Bool { activeProcess != nil || activeNativeTask != nil }
     var isHidden: Bool {
         get { container.isHidden }
         set { container.isHidden = newValue }
@@ -146,7 +210,7 @@ final class ProcessRunner {
     }
 
     func run(_ url: URL, arguments: [String], name: String, workingDirectory: URL, needsConfirmation: Bool, packageExtension: String? = nil) {
-        guard activeProcess == nil else {
+        guard !isRunning else {
             onAlert?("仍有任务在运行", "请等待当前任务结束或先停止它。")
             return
         }
@@ -264,7 +328,74 @@ final class ProcessRunner {
         }
     }
 
+    /// 在后台并发队列执行原生 Swift 任务，复用底部输出面板、停止按钮与右滑确认条。
+    func runNativeTask(name: String, commandLine: String, needsConfirmation: Bool, body: @escaping (NativeTaskContext) -> Int32) {
+        guard !isRunning else {
+            onAlert?("仍有任务在运行", "请等待当前任务结束或先停止它。")
+            return
+        }
+        container.isHidden = false
+        packageExtension = nil
+
+        resetErrorState()
+        hasRealOutput = true
+        copyOutputButton.isEnabled = true
+        clearButton.isEnabled = true
+        lastTaskName = name
+        lastCommandLine = commandLine
+        lastWorkingDirectory = ToolboxConfig.activeConfigURL.deletingLastPathComponent().path
+        outputView.string = ""
+        outputView.textColor = .textColor
+        statusPill.set(.running, "执行中 · \(name)")
+        stopButton.isHidden = false
+
+        let context = NativeTaskContext(
+            emitter: { [weak self] text, isError in
+                DispatchQueue.main.async {
+                    self?.handleOutputChunk(text, isErrorStream: isError, needsConfirmation: false)
+                }
+            },
+            promptTrigger: { [weak self] prompt in
+                DispatchQueue.main.async {
+                    self?.handleOutputChunk(prompt, isErrorStream: false, needsConfirmation: needsConfirmation)
+                }
+            }
+        )
+        activeNativeTask = context
+        onStateChange?()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let status = body(context)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.confirmationRow.isHidden = true
+                self.slideToConfirm.reset()
+                let success = status == 0 && !context.isCancelled
+                self.lastExitCode = status
+                self.didFail = !success
+                if !success {
+                    self.highlightStderrRanges()
+                }
+                let summary = success ? "\n执行结束。\n" : (context.isCancelled ? "\n任务已停止。\n" : "\n执行失败，退出码 \(status)。\n")
+                self.appendOutput(summary, color: success ? .systemGreen : .systemRed, isError: !success)
+                self.revealButton.isHidden = true
+                self.updateErrorIndicators()
+                self.statusPill.set(success ? .success : .failure, "\(success ? "已完成" : (context.isCancelled ? "已停止" : "执行失败")) · \(name)")
+                self.stopButton.isHidden = true
+                self.activeNativeTask = nil
+                self.onStateChange?()
+                self.onProcessFinished?(success)
+                self.onSelfTestCheck?()
+            }
+        }
+    }
+
     func terminate() {
+        if let activeNativeTask {
+            statusPill.set(.running, "正在停止…")
+            activeNativeTask.cancel()
+            return
+        }
         guard let activeProcess, activeProcess.isRunning else { return }
         statusPill.set(.running, "正在停止…")
         activeProcess.terminate()
@@ -273,6 +404,10 @@ final class ProcessRunner {
     func finishConfirmation(_ response: String?) {
         confirmationRow.isHidden = true
         slideToConfirm.reset()
+        if let activeNativeTask {
+            activeNativeTask.resolveConfirmation(response)
+            return
+        }
         guard let handle = confirmationInput else { return }
         confirmationInput = nil
         defer { try? handle.close() }
@@ -348,7 +483,7 @@ final class ProcessRunner {
 
     /// 空闲后裁剪超长构建日志以释放 NSTextStorage 内存（保留末尾摘要，失败任务不裁剪以便排错）。
     func trimOutputIfIdle(keepLines: Int = 200) {
-        guard activeProcess == nil, !didFail, let storage = outputView.textStorage else { return }
+        guard !isRunning, !didFail, let storage = outputView.textStorage else { return }
         guard storage.length > 120_000 else { return }
         let text = storage.string as NSString
         var remaining = keepLines
@@ -409,7 +544,7 @@ final class ProcessRunner {
         hasRealOutput = false
         copyOutputButton.isEnabled = false
         resetErrorState()
-        if activeProcess == nil {
+        if !isRunning {
             clearButton.isEnabled = false
             statusPill.set(.idle, L("空闲", "Idle"))
         }
