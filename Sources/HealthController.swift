@@ -946,7 +946,16 @@ final class HealthController: NSObject, NSMenuDelegate, UNUserNotificationCenter
         panel.dismiss(animated: animated)
     }
 
-    /// 不依赖主窗口可见性的顶层悬浮提醒横幅，解决主窗口关闭/后台时轻柔提醒、喝水提醒静默丢失的问题。
+    private func playFallbackAlertSound() {
+        guard !isHeadlessTest else { return }
+        if let sound = NSSound(named: NSSound.Name("Glass")) {
+            sound.play()
+        } else {
+            NSSound.beep()
+        }
+    }
+
+    /// 不依赖主窗口可见性的顶层悬浮提醒横幅，解决主窗口关闭/后台或系统通知不可见时提醒静默丢失的问题。
     private func presentReminderBanner(
         symbol: String,
         accent: NSColor,
@@ -954,10 +963,14 @@ final class HealthController: NSObject, NSMenuDelegate, UNUserNotificationCenter
         detail: String?,
         actionTitle: String? = nil,
         onAction: (() -> Void)? = nil,
-        duration: TimeInterval = 7.0
+        duration: TimeInterval = 7.0,
+        playSound: Bool = true
     ) {
         guard !isHeadlessTest else { return }
         dismissBanner(animated: false)
+        if playSound {
+            playFallbackAlertSound()
+        }
         let banner = HealthFloatingBannerWindow(
             symbol: symbol,
             accent: accent,
@@ -1040,6 +1053,8 @@ final class HealthController: NSObject, NSMenuDelegate, UNUserNotificationCenter
     func sendTestSystemNotification() {
         guard !isHeadlessTest else { return }
         configureSystemNotifications()
+        let testTitle = L("健康提醒已就绪", "Wellness Notifications Ready")
+        let testBody = L("之后护眼、起身和喝水都会通过 macOS 系统通知提醒你。", "Eye rest, stand breaks, and hydration alerts will arrive as macOS notifications.")
         guard canUseUserNotifications else {
             presentReminderBanner(
                 symbol: "bell.badge.fill",
@@ -1056,18 +1071,64 @@ final class HealthController: NSObject, NSMenuDelegate, UNUserNotificationCenter
                 guard let self else { return }
                 switch notifSettings.authorizationStatus {
                 case .authorized, .provisional:
+                    if notifSettings.alertStyle == .none {
+                        self.presentReminderBanner(
+                            symbol: "bell.badge.fill",
+                            accent: UI.workbenchAccent,
+                            title: testTitle,
+                            detail: L("系统通知样式当前为「无」，已自动降级为顶层悬浮横幅。", "macOS alert style is set to None; showing floating banner fallback."),
+                            duration: 6.0
+                        )
+                        ToastCenter.shared.show(
+                            L("系统通知横幅样式为「无」", "System notification style is None"),
+                            detail: L("请在系统设置 → 通知中将「开发工具箱」改为横幅或提醒", "Set Developer Toolbox alerts to Banners or Alerts in System Settings"),
+                            style: .warning,
+                            duration: 6.0
+                        )
+                        self.openSystemNotificationSettings()
+                        return
+                    }
                     self.postSystemNotificationRequest(
                         identifier: "health.test.\(Int(Date().timeIntervalSince1970))",
                         categoryIdentifier: Self.waterCategoryID,
-                        title: L("健康提醒已就绪", "Wellness Notifications Ready"),
-                        body: L("之后护眼、起身和喝水都会通过 macOS 系统通知提醒你。", "Eye rest, stand breaks, and hydration alerts will arrive as macOS notifications.")
-                    )
-                    ToastCenter.shared.show(L("已发送测试系统通知", "Test system notification sent"), style: .success)
+                        title: testTitle,
+                        body: testBody
+                    ) { [weak self] error in
+                        guard let self else { return }
+                        if let error {
+                            self.presentReminderBanner(
+                                symbol: "bell.badge.fill",
+                                accent: UI.workbenchAccent,
+                                title: testTitle,
+                                detail: L("系统通知投递失败，已自动降级为悬浮横幅（\(error.localizedDescription)）", "System notification failed; showing banner fallback (\(error.localizedDescription))"),
+                                duration: 6.0
+                            )
+                            ToastCenter.shared.show(
+                                L("系统通知投递失败，已降级为悬浮横幅", "System notification failed; fell back to banner"),
+                                detail: error.localizedDescription,
+                                style: .warning,
+                                duration: 5.0
+                            )
+                        } else {
+                            ToastCenter.shared.show(
+                                L("已发送测试系统通知", "Test system notification sent"),
+                                detail: L("若开启专注模式，可在右上角通知中心查看", "If Focus mode is on, check Notification Center at the top-right"),
+                                style: .success
+                            )
+                        }
+                    }
                 case .notDetermined:
                     self.requestSystemNotificationAuthorization { granted in
                         if granted {
                             self.sendTestSystemNotification()
                         } else {
+                            self.presentReminderBanner(
+                                symbol: "bell.badge.fill",
+                                accent: UI.workbenchAccent,
+                                title: testTitle,
+                                detail: L("未授予系统通知权限，将使用顶层悬浮横幅提醒。", "Notification permission denied; using floating banner fallback."),
+                                duration: 6.0
+                            )
                             ToastCenter.shared.show(
                                 L("未授予系统通知权限", "Notification permission not granted"),
                                 detail: L("请在系统设置 → 通知中允许「开发工具箱」", "Allow Developer Toolbox in System Settings → Notifications"),
@@ -1077,6 +1138,13 @@ final class HealthController: NSObject, NSMenuDelegate, UNUserNotificationCenter
                         }
                     }
                 case .denied:
+                    self.presentReminderBanner(
+                        symbol: "bell.badge.fill",
+                        accent: UI.workbenchAccent,
+                        title: testTitle,
+                        detail: L("macOS 已关闭通知权限，当前由顶层悬浮横幅兜底提醒。", "macOS notifications are disabled; floating banner fallback is active."),
+                        duration: 6.0
+                    )
                     ToastCenter.shared.show(
                         L("macOS 已关闭开发工具箱的通知权限", "macOS notifications are disabled"),
                         detail: L("点击「系统通知设置」开启横幅与提示音", "Open System Notification Settings to enable banners & sound"),
@@ -1123,12 +1191,21 @@ final class HealthController: NSObject, NSMenuDelegate, UNUserNotificationCenter
                 guard let self else { return }
                 switch notifSettings.authorizationStatus {
                 case .authorized, .provisional:
+                    // 若系统设置里通知横幅样式被设为「无」，直接降级到顶层悬浮横幅 + 提示音，避免静默漏报
+                    guard notifSettings.alertStyle != .none else {
+                        showFallback()
+                        return
+                    }
                     self.postSystemNotificationRequest(
                         identifier: "\(identifier).\(Int(Date().timeIntervalSince1970))",
                         categoryIdentifier: categoryIdentifier,
                         title: title,
                         body: body
-                    )
+                    ) { error in
+                        if error != nil {
+                            showFallback()
+                        }
+                    }
                 case .notDetermined:
                     self.requestSystemNotificationAuthorization { granted in
                         if granted {
@@ -1137,7 +1214,11 @@ final class HealthController: NSObject, NSMenuDelegate, UNUserNotificationCenter
                                 categoryIdentifier: categoryIdentifier,
                                 title: title,
                                 body: body
-                            )
+                            ) { error in
+                                if error != nil {
+                                    showFallback()
+                                }
+                            }
                         } else {
                             showFallback()
                         }
@@ -1155,7 +1236,8 @@ final class HealthController: NSObject, NSMenuDelegate, UNUserNotificationCenter
         center.getNotificationSettings { [weak self] notifSettings in
             DispatchQueue.main.async {
                 guard let self else { return }
-                if notifSettings.authorizationStatus == .authorized || notifSettings.authorizationStatus == .provisional {
+                if (notifSettings.authorizationStatus == .authorized || notifSettings.authorizationStatus == .provisional),
+                   notifSettings.alertStyle != .none {
                     self.postSystemNotificationRequest(
                         identifier: "\(identifier).\(Int(Date().timeIntervalSince1970))",
                         categoryIdentifier: categoryIdentifier,
@@ -1167,7 +1249,13 @@ final class HealthController: NSObject, NSMenuDelegate, UNUserNotificationCenter
         }
     }
 
-    private func postSystemNotificationRequest(identifier: String, categoryIdentifier: String, title: String, body: String) {
+    private func postSystemNotificationRequest(
+        identifier: String,
+        categoryIdentifier: String,
+        title: String,
+        body: String,
+        completion: ((Error?) -> Void)? = nil
+    ) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
@@ -1177,7 +1265,11 @@ final class HealthController: NSObject, NSMenuDelegate, UNUserNotificationCenter
             content.interruptionLevel = .timeSensitive
         }
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
+        UNUserNotificationCenter.current().add(request) { error in
+            DispatchQueue.main.async {
+                completion?(error)
+            }
+        }
     }
 
     func userNotificationCenter(
@@ -1281,7 +1373,7 @@ final class HealthController: NSObject, NSMenuDelegate, UNUserNotificationCenter
             titleText = " \(mins)m"
         }
 
-        let signature = "\(symbolName)|\(snap.isSittingOverdue)|\(titleText)|\(snap.stats.waterMl)"
+        let signature = "\(symbolName)|\(snap.isSittingOverdue)|\(titleText)|\(snap.stats.waterMl)|\(snap.pauseReason ?? "")"
         guard signature != lastMenuBarSignature else { return }
         lastMenuBarSignature = signature
 
@@ -1291,10 +1383,17 @@ final class HealthController: NSObject, NSMenuDelegate, UNUserNotificationCenter
         button.contentTintColor = snap.isSittingOverdue ? .systemOrange : nil
         button.imagePosition = .imageLeading
         button.title = titleText
-        button.toolTip = L(
-            "健康助手 · 喝水 \(snap.stats.waterMl)/\(snap.settings.waterGoalMl)ml",
-            "Wellness · Water \(snap.stats.waterMl)/\(snap.settings.waterGoalMl)ml"
-        )
+        if let reason = snap.pauseReason {
+            button.toolTip = L(
+                "健康助手 · \(reason) · 喝水 \(snap.stats.waterMl)/\(snap.settings.waterGoalMl)ml",
+                "Wellness · \(reason) · Water \(snap.stats.waterMl)/\(snap.settings.waterGoalMl)ml"
+            )
+        } else {
+            button.toolTip = L(
+                "健康助手 · 喝水 \(snap.stats.waterMl)/\(snap.settings.waterGoalMl)ml",
+                "Wellness · Water \(snap.stats.waterMl)/\(snap.settings.waterGoalMl)ml"
+            )
+        }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
