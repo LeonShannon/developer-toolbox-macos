@@ -39,6 +39,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         onDevicesMutated: { [weak self] in self?.refreshDevices() },
         onAlert: { [weak self] title, detail in self?.showAlert(title, detail) }
     )
+    private lazy var healthController = HealthController()
     private lazy var buildReaper = BuildReaper(
         isToolboxBusy: { [weak self] in self?.runner.isRunning ?? false },
         onReaped: { [weak self] _, summary in
@@ -86,7 +87,11 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             self?.updateRunButton()
             self?.updateRunnerVisibility()
         }
+        healthController.onOpenHealthPage = { [weak self] in self?.openPage(.health) }
+        healthController.start()
+
         runner.onProcessFinished = { [weak self] _ in
+            self?.healthController.notifyBuildFinished()
             guard let self, let context = self.activeBuildContext else { return }
             self.activeBuildContext = nil
             self.buildReaper.scheduleAfterBuild(
@@ -150,6 +155,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             DistributedNotificationCenter.default().removeObserver(observer)
             systemThemeObserver = nil
         }
+        healthController.stop()
         buildReaper.cancelAll()
         ToolboxProcesses.shutDown()
     }
@@ -442,6 +448,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         NSApp.activate(ignoringOtherApps: true)
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         window?.makeKeyAndOrderFront(nil)
+        if currentPage == .health { healthController.refreshUI() }
         if shouldRefresh && !CommandLine.arguments.contains("--check") && !CommandLine.arguments.contains("--snapshot") {
             performDeviceRefresh(showToast: false)
         }
@@ -694,7 +701,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     private func updateRunnerVisibility() {
         guard let page = currentPage else { return }
         runner.setOutputTitle(isBuild: page == .build)
-        runner.isHidden = page == .logs || (!runner.isRunning && (page == .settings || page == .wireless))
+        runner.isHidden = page == .logs || (!runner.isRunning && (page == .settings || page == .wireless || page == .health))
     }
 
     private func refreshSidebarCellsSelection(animated: Bool) {
@@ -723,6 +730,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             UI.revealPage(tabs, direction: SidebarMotionPreferences.directionalTransition ? direction : 0)
         }
         if page == .settings { updateLoginControls() }
+        if page == .health { healthController.refreshUI() }
         if page == .wireless && !CommandLine.arguments.contains("--check") && !CommandLine.arguments.contains("--snapshot") {
             wirelessController.scanWirelessDevices()
         }
@@ -771,6 +779,8 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             header = UI.hstack([titleBlock, UI.spacer(), ActionButton(L("添加项目…", "Add Project…"), symbol: "folder.badge.plus") { [weak self] in self?.pickAndAddProject() }], spacing: 12)
         } else if page == .wireless {
             header = UI.hstack([titleBlock, UI.spacer(), wirelessController.makeHeaderControls()], spacing: 12)
+        } else if page == .health {
+            header = UI.hstack([titleBlock, UI.spacer(), healthController.makeHeaderControls()], spacing: 12)
         } else {
             header = titleBlock
         }
@@ -789,6 +799,8 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             stack.addFullWidth(makeScreenshotCard())
         case .wireless:
             stack.addFullWidth(wirelessController.makeContentView())
+        case .health:
+            stack.addFullWidth(healthController.makeContentView())
         case .cleanup:
             stack.addFullWidth(makeBuildHistoryCard())
             stack.addFullWidth(makeCleanupCard())
@@ -821,7 +833,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         case .logs:
             break
         }
-        if page != .settings {
+        if page != .settings && page != .health {
             let compactHeight = scroll.heightAnchor.constraint(equalTo: document.heightAnchor)
             compactHeight.priority = .init(490)
             compactHeight.isActive = true
@@ -1476,6 +1488,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
                 let isRelease = arguments.contains("--release") || arguments.contains("--rebuild-channel")
                 activeBuildContext = (platform, projectPath, isRelease)
                 buildReaper.cancel(platform: platform)
+                healthController.notifyBuildStarted(name: name ?? tool.displayName(arguments: arguments))
             } else {
                 activeBuildContext = nil
             }
@@ -1844,6 +1857,11 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
               BuildReaper.hasBusyGradleDaemon(gradleBusyStatus),
               !BuildReaper.hasIdleGradleDaemon("No Gradle daemons are running.") else {
             print("构建进程回收器自检失败")
+            exit(1)
+        }
+
+        guard HealthController.runUnitSelfTest() else {
+            print("健康助手自检失败")
             exit(1)
         }
 

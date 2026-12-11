@@ -452,7 +452,7 @@ enum Tool: String, CaseIterable {
 
 enum Page: Int, CaseIterable {
     case build, screenshot, logs, cleanup, upload, settings, cacheCleanup
-    case wireless
+    case wireless, health
 
     var title: String {
         switch self {
@@ -460,6 +460,7 @@ enum Page: Int, CaseIterable {
         case .screenshot: "手机截图"
         case .logs: "设备日志"
         case .wireless: "无线设备"
+        case .health: "健康助手"
         case .cleanup: "清理构建产物"
         case .cacheCleanup: "清理缓存"
         case .upload: "上传符号"
@@ -472,6 +473,7 @@ enum Page: Int, CaseIterable {
         .screenshot: "Screenshot",
         .logs: "Device Logs",
         .wireless: "Wireless Devices",
+        .health: "Wellness",
         .cleanup: "Build Artifacts",
         .cacheCleanup: "Cache Cleanup",
         .upload: "Upload Symbols",
@@ -488,6 +490,7 @@ enum Page: Int, CaseIterable {
         case .screenshot: "选择设备后截图，图片会自动复制到剪贴板。"
         case .logs: "实时查看 logcat / hilog，支持组合筛选与收藏。"
         case .wireless: "扫描局域网无线调试设备，一键连接或将 USB 设备切换为无线模式。"
+        case .health: "20-20-20 护眼、久坐起身减压与喝水打卡，贴合编码与构建节奏。"
         case .cleanup: "释放磁盘空间，移动前会先列出清单等待确认。"
         case .cacheCleanup: "查看可重建缓存的占用空间，确认后移到废纸篓。"
         case .upload: "把混淆 mapping 上传到 Bugly，便于还原崩溃堆栈。"
@@ -500,6 +503,7 @@ enum Page: Int, CaseIterable {
         .screenshot: "Pick a connected device to capture its screen directly to your clipboard.",
         .logs: "Stream live logcat / hilog with combined filters and saved bookmarks.",
         .wireless: "Scan LAN wireless debugging devices, connect in one click, or switch USB devices to Wi-Fi.",
+        .health: "20-20-20 eye rest, sciatica-friendly stand breaks, and hydration tracking tuned to your coding flow.",
         .cleanup: "Reclaim disk space safely—directories are previewed before moving to Trash.",
         .cacheCleanup: "Inspect rebuildable cache usage and move selected caches to Trash after confirmation.",
         .upload: "Upload obfuscation mapping files to Bugly for crash symbolication.",
@@ -516,6 +520,7 @@ enum Page: Int, CaseIterable {
         case .screenshot: "camera.viewfinder"
         case .logs: "list.bullet.rectangle.fill"
         case .wireless: "wifi"
+        case .health: "heart.fill"
         case .cleanup: "trash.fill"
         case .cacheCleanup: Tool.gradleCleanup.symbol
         case .upload: "arrow.up.doc.fill"
@@ -529,6 +534,7 @@ enum Page: Int, CaseIterable {
         case .screenshot: .systemPurple
         case .logs: .systemIndigo
         case .wireless: .systemBlue
+        case .health: .systemPink
         case .cleanup: .systemOrange
         case .cacheCleanup: Tool.gradleCleanup.tint
         case .upload: .systemTeal
@@ -541,6 +547,7 @@ enum Page: Int, CaseIterable {
         switch section {
         case "构建与发布": return "BUILD & RELEASE"
         case "设备": return "DEVICES"
+        case "健康": return "WELLNESS"
         case "维护": return "MAINTENANCE"
         default: return section
         }
@@ -550,6 +557,7 @@ enum Page: Int, CaseIterable {
     static let sidebarLayout: [(section: String, pages: [Page])] = [
         ("构建与发布", [.build, .upload]),
         ("设备", [.screenshot, .logs, .wireless]),
+        ("健康", [.health]),
         ("维护", [.cleanup, .cacheCleanup, .settings]),
     ]
 }
