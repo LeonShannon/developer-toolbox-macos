@@ -219,13 +219,17 @@ final class HealthPageView: NSStackView {
     // 规则配置控件
     private let enabledToggle: LiquidToggle
     private let menuBarToggle: LiquidToggle
+    private let systemNotificationToggle: LiquidToggle
+    private let testNotificationButton: ActionButton
+    private let openNotificationSettingsButton: ActionButton
     private let stylePicker: MagneticSegmentedControl
     private let styleDetailLabel = UI.note("", size: 11.5)
     private let eyeIntervalPicker: MagneticSegmentedControl
     private let standIntervalPicker: MagneticSegmentedControl
     private let waterGoalPicker: MagneticSegmentedControl
     private let waterCupPicker: MagneticSegmentedControl
-    private let smartPauseToggle: LiquidToggle
+    private let smartPausePicker: MagneticSegmentedControl
+    private let smartPauseHintLabel = UI.note("", size: 11.5)
     private let buildBreakToggle: LiquidToggle
 
     private var isSyncingControls = false
@@ -237,6 +241,8 @@ final class HealthPageView: NSStackView {
         onUndoWater: @escaping () -> Void,
         onTriggerEyeBreak: @escaping () -> Void,
         onTriggerStandBreak: @escaping () -> Void,
+        onTestNotification: @escaping () -> Void,
+        onOpenNotificationSettings: @escaping () -> Void,
         onUpdateSettings: @escaping ((inout HealthSettings) -> Void) -> Void
     ) {
         self.onUpdateSettings = onUpdateSettings
@@ -253,6 +259,13 @@ final class HealthPageView: NSStackView {
             isOn: snapshot.settings.showMenuBarItem,
             trailingSwitch: true
         )
+        self.systemNotificationToggle = LiquidToggle(
+            title: L("发送 macOS 系统通知（含提示音与快捷操作按钮）", "Send macOS system notifications (with sound & quick actions)"),
+            isOn: snapshot.settings.systemNotificationEnabled,
+            trailingSwitch: true
+        )
+        self.testNotificationButton = ActionButton(L("测试系统通知", "Test Notification"), symbol: "bell.badge", handler: onTestNotification)
+        self.openNotificationSettingsButton = ActionButton(L("系统通知设置…", "System Settings…"), symbol: "gearshape", handler: onOpenNotificationSettings)
         self.stylePicker = MagneticSegmentedControl(
             labels: HealthReminderStyle.allCases.map(\.localizedTitle),
             selected: HealthReminderStyle.allCases.firstIndex(of: snapshot.settings.reminderStyle) ?? 1
@@ -273,10 +286,9 @@ final class HealthPageView: NSStackView {
             labels: HealthSettings.waterCupOptions.map { "\($0) ml" },
             selected: HealthSettings.waterCupOptions.firstIndex(of: snapshot.settings.waterCupMl) ?? 1
         )
-        self.smartPauseToggle = LiquidToggle(
-            title: L("智能防打扰（离开电脑自动重置，会议 / 全屏自动顺延）", "Smart Pause (auto-reset when away, defer during meetings / fullscreen)"),
-            isOn: snapshot.settings.smartPauseEnabled,
-            trailingSwitch: true
+        self.smartPausePicker = MagneticSegmentedControl(
+            labels: [L("开启免打扰", "Enabled"), L("忽略免打扰", "Ignore DND")],
+            selected: snapshot.settings.smartPauseEnabled ? 0 : 1
         )
         self.buildBreakToggle = LiquidToggle(
             title: L("编译间隙护眼提醒（构建超过 15 秒时轻柔提示远眺与眨眼）", "Build-time eye nudge (gentle blink & look-away prompt on builds > 15s)"),
@@ -418,15 +430,17 @@ final class HealthPageView: NSStackView {
             detail: L("所有计时与统计仅保存在本机，按需开启，不打断会议与演示。", "All timers and stats stay local on your Mac—zero cloud sync, meeting-aware.")
         ))
 
-        for toggle in [enabledToggle, menuBarToggle, smartPauseToggle, buildBreakToggle] {
+        for toggle in [enabledToggle, menuBarToggle, systemNotificationToggle, buildBreakToggle] {
             toggle.bezelColor = UI.workbenchAccent
         }
-        for picker in [stylePicker, eyeIntervalPicker, standIntervalPicker, waterGoalPicker, waterCupPicker] {
+        for picker in [stylePicker, eyeIntervalPicker, standIntervalPicker, waterGoalPicker, waterCupPicker, smartPausePicker] {
             picker.selectedSegmentBezelColor = UI.workbenchAccent
         }
 
         card.addFullWidth(enabledToggle)
         card.addFullWidth(menuBarToggle)
+        card.addFullWidth(systemNotificationToggle)
+        card.addFullWidth(UI.hstack([UI.note(L("未授权时自动降级为屏幕右上角悬浮横幅", "Falls back to top-right floating banner if denied"), size: 11.5), UI.spacer(), testNotificationButton, openNotificationSettingsButton], spacing: 8))
         card.addFullWidth(UI.separator())
 
         card.addFullWidth(ruleRow(L("提醒强度", "Reminder intensity"), control: stylePicker))
@@ -437,7 +451,8 @@ final class HealthPageView: NSStackView {
         card.addFullWidth(ruleRow(L("单杯快捷容量", "Quick cup size"), control: waterCupPicker))
 
         card.addFullWidth(UI.separator())
-        card.addFullWidth(smartPauseToggle)
+        card.addFullWidth(ruleRow(L("免打扰规则", "Do Not Disturb rules"), control: smartPausePicker))
+        card.addFullWidth(smartPauseHintLabel)
         card.addFullWidth(buildBreakToggle)
         addFullWidth(card)
     }
@@ -456,6 +471,10 @@ final class HealthPageView: NSStackView {
         menuBarToggle.onChange = { [weak self] on in
             guard let self, !self.isSyncingControls else { return }
             self.onUpdateSettings { $0.showMenuBarItem = on }
+        }
+        systemNotificationToggle.onChange = { [weak self] on in
+            guard let self, !self.isSyncingControls else { return }
+            self.onUpdateSettings { $0.systemNotificationEnabled = on }
         }
         stylePicker.onChange = { [weak self] idx in
             guard let self, !self.isSyncingControls, HealthReminderStyle.allCases.indices.contains(idx) else { return }
@@ -477,9 +496,9 @@ final class HealthPageView: NSStackView {
             guard let self, !self.isSyncingControls, HealthSettings.waterCupOptions.indices.contains(idx) else { return }
             self.onUpdateSettings { $0.waterCupMl = HealthSettings.waterCupOptions[idx] }
         }
-        smartPauseToggle.onChange = { [weak self] on in
+        smartPausePicker.onChange = { [weak self] idx in
             guard let self, !self.isSyncingControls else { return }
-            self.onUpdateSettings { $0.smartPauseEnabled = on }
+            self.onUpdateSettings { $0.smartPauseEnabled = (idx == 0) }
         }
         buildBreakToggle.onChange = { [weak self] on in
             guard let self, !self.isSyncingControls else { return }
@@ -561,6 +580,9 @@ final class HealthPageView: NSStackView {
         enabledToggle.state = snap.settings.isEnabled ? .on : .off
         menuBarToggle.state = snap.settings.showMenuBarItem ? .on : .off
         menuBarToggle.isEnabled = snap.settings.isEnabled
+        systemNotificationToggle.state = snap.settings.systemNotificationEnabled ? .on : .off
+        systemNotificationToggle.isEnabled = snap.settings.isEnabled
+        testNotificationButton.isEnabled = snap.settings.isEnabled
         if let idx = HealthReminderStyle.allCases.firstIndex(of: snap.settings.reminderStyle) {
             stylePicker.selectedSegment = idx
         }
@@ -577,14 +599,16 @@ final class HealthPageView: NSStackView {
         if let idx = HealthSettings.waterCupOptions.firstIndex(of: snap.settings.waterCupMl) {
             waterCupPicker.selectedSegment = idx
         }
-        smartPauseToggle.state = snap.settings.smartPauseEnabled ? .on : .off
+        smartPausePicker.selectedSegment = snap.settings.smartPauseEnabled ? 0 : 1
+        smartPauseHintLabel.stringValue = snap.settings.smartPauseEnabled
+            ? L("开启免打扰：离开键鼠（60s / 3m）自动重置计时，Zoom / 腾讯会议 / 原生全屏时顺延。", "Enabled: auto-resets when away (60s / 3m) and defers during Zoom, Tencent Meeting, or native fullscreen.")
+            : L("已忽略免打扰：无论是否离座、开会或全屏，到点都会准时发通知提醒。", "Ignoring DND: reminders fire on schedule regardless of idle time, meetings, or fullscreen.")
         buildBreakToggle.state = snap.settings.buildBreakEnabled ? .on : .off
 
         let controlsEnabled = snap.settings.isEnabled
-        for picker in [stylePicker, eyeIntervalPicker, standIntervalPicker, waterGoalPicker, waterCupPicker] {
+        for picker in [stylePicker, eyeIntervalPicker, standIntervalPicker, waterGoalPicker, waterCupPicker, smartPausePicker] {
             picker.isEnabled = controlsEnabled
         }
-        smartPauseToggle.isEnabled = controlsEnabled
         buildBreakToggle.isEnabled = controlsEnabled
         isSyncingControls = false
     }

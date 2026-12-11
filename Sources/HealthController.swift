@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import QuartzCore
+import UserNotifications
 
 // MARK: - 模型与持久化
 
@@ -58,6 +59,7 @@ struct HealthSettings: Codable, Equatable {
     var reminderStyle: HealthReminderStyle = .overlay
     var smartPauseEnabled: Bool = true
     var buildBreakEnabled: Bool = true
+    var systemNotificationEnabled: Bool = true
 
     static let eyeIntervalOptions = [15, 20, 30]
     static let standIntervalOptions = [30, 35, 45, 60]
@@ -65,6 +67,53 @@ struct HealthSettings: Codable, Equatable {
     static let waterCupOptions = [200, 250, 300]
 
     private static let key = "developerToolboxHealthSettings"
+
+    init(
+        isEnabled: Bool = true,
+        showMenuBarItem: Bool = true,
+        eyeIntervalMinutes: Int = 20,
+        eyeDurationSeconds: Int = 20,
+        standIntervalMinutes: Int = 35,
+        standDurationSeconds: Int = 120,
+        waterGoalMl: Int = 2000,
+        waterCupMl: Int = 250,
+        waterReminderMinutes: Int = 50,
+        reminderStyle: HealthReminderStyle = .overlay,
+        smartPauseEnabled: Bool = true,
+        buildBreakEnabled: Bool = true,
+        systemNotificationEnabled: Bool = true
+    ) {
+        self.isEnabled = isEnabled
+        self.showMenuBarItem = showMenuBarItem
+        self.eyeIntervalMinutes = eyeIntervalMinutes
+        self.eyeDurationSeconds = eyeDurationSeconds
+        self.standIntervalMinutes = standIntervalMinutes
+        self.standDurationSeconds = standDurationSeconds
+        self.waterGoalMl = waterGoalMl
+        self.waterCupMl = waterCupMl
+        self.waterReminderMinutes = waterReminderMinutes
+        self.reminderStyle = reminderStyle
+        self.smartPauseEnabled = smartPauseEnabled
+        self.buildBreakEnabled = buildBreakEnabled
+        self.systemNotificationEnabled = systemNotificationEnabled
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        showMenuBarItem = try c.decodeIfPresent(Bool.self, forKey: .showMenuBarItem) ?? true
+        eyeIntervalMinutes = try c.decodeIfPresent(Int.self, forKey: .eyeIntervalMinutes) ?? 20
+        eyeDurationSeconds = try c.decodeIfPresent(Int.self, forKey: .eyeDurationSeconds) ?? 20
+        standIntervalMinutes = try c.decodeIfPresent(Int.self, forKey: .standIntervalMinutes) ?? 35
+        standDurationSeconds = try c.decodeIfPresent(Int.self, forKey: .standDurationSeconds) ?? 120
+        waterGoalMl = try c.decodeIfPresent(Int.self, forKey: .waterGoalMl) ?? 2000
+        waterCupMl = try c.decodeIfPresent(Int.self, forKey: .waterCupMl) ?? 250
+        waterReminderMinutes = try c.decodeIfPresent(Int.self, forKey: .waterReminderMinutes) ?? 50
+        reminderStyle = try c.decodeIfPresent(HealthReminderStyle.self, forKey: .reminderStyle) ?? .overlay
+        smartPauseEnabled = try c.decodeIfPresent(Bool.self, forKey: .smartPauseEnabled) ?? true
+        buildBreakEnabled = try c.decodeIfPresent(Bool.self, forKey: .buildBreakEnabled) ?? true
+        systemNotificationEnabled = try c.decodeIfPresent(Bool.self, forKey: .systemNotificationEnabled) ?? true
+    }
 
     static func load() -> HealthSettings {
         guard let data = UserDefaults.standard.data(forKey: key),
@@ -131,7 +180,7 @@ struct HealthSnapshot {
 
 // MARK: - 健康助手控制器
 
-final class HealthController: NSObject, NSMenuDelegate {
+final class HealthController: NSObject, NSMenuDelegate, UNUserNotificationCenterDelegate {
     static let standDecompressionTips: [(zh: String, en: String)] = [
         ("起身缓慢走动 2 分钟，减轻坐骨神经与梨状肌持续受压。", "Walk gently for 2 minutes to relieve pressure on the sciatic nerve."),
         ("靠墙站立 1 分钟，双肩自然下沉，放松下背与骨盆。", "Stand against a wall for 1 minute with relaxed shoulders to ease lower back tension."),
@@ -171,10 +220,16 @@ final class HealthController: NSObject, NSMenuDelegate {
     private var activeBreakElapsedSeconds: Int = 0
     private var tipCursor: Int = 0
 
+    /// 智能防打扰自然离座阈值：避免看文档/读代码短暂停顿被误判为离座并清零计时。
+    static let naturalEyeAwaySeconds: TimeInterval = 60
+    static let naturalStandAwaySeconds: TimeInterval = 180
+
     private var buildStartDate: Date?
     private var didNudgeCurrentBuild = false
 
     private var tickTimer: Timer?
+    private var timerActivity: NSObjectProtocol?
+    private var lastTickDate: Date?
     private var healthStatusItem: NSStatusItem?
     private var lastMenuBarSignature: String?
     private var sleepObserver: NSObjectProtocol?
@@ -183,6 +238,7 @@ final class HealthController: NSObject, NSMenuDelegate {
     private var activeObserver: NSObjectProtocol?
 
     private var overlayWindow: HealthBreakOverlayWindow?
+    private var bannerWindow: HealthFloatingBannerWindow?
     private weak var healthPageView: HealthPageView?
     private weak var headerControls: HealthHeaderControls?
 
@@ -206,6 +262,10 @@ final class HealthController: NSObject, NSMenuDelegate {
 
     func start() {
         guard !isHeadlessTest else { return }
+        configureSystemNotifications()
+        if settings.systemNotificationEnabled {
+            requestSystemNotificationAuthorization()
+        }
         installWorkspaceObservers()
         syncTimerAndMenuBar()
     }
@@ -213,7 +273,10 @@ final class HealthController: NSObject, NSMenuDelegate {
     func stop() {
         tickTimer?.invalidate()
         tickTimer = nil
+        lastTickDate = nil
+        endTimerActivity()
         dismissOverlay(animated: false)
+        dismissBanner(animated: false)
         removeMenuBarItem()
         for observer in [sleepObserver, wakeObserver, resignObserver, activeObserver].compactMap({ $0 }) {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
@@ -224,10 +287,26 @@ final class HealthController: NSObject, NSMenuDelegate {
         activeObserver = nil
     }
 
+    private func beginTimerActivity() {
+        guard timerActivity == nil else { return }
+        timerActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Developer Toolbox health reminder timer"
+        )
+    }
+
+    private func endTimerActivity() {
+        if let activity = timerActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            timerActivity = nil
+        }
+    }
+
     private func installWorkspaceObservers() {
         let nc = NSWorkspace.shared.notificationCenter
         sleepObserver = nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
             self?.isSystemAsleep = true
+            self?.lastTickDate = nil
             self?.emitSnapshot()
         }
         wakeObserver = nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -237,6 +316,7 @@ final class HealthController: NSObject, NSMenuDelegate {
         }
         resignObserver = nc.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.isSystemAsleep = true
+            self?.lastTickDate = nil
             self?.emitSnapshot()
         }
         activeObserver = nc.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -252,6 +332,7 @@ final class HealthController: NSObject, NSMenuDelegate {
         continuousSitSeconds = 0
         eyeSnoozeStreak = 0
         standSnoozeStreak = 0
+        lastTickDate = nil
     }
 
     // MARK: - 视图工厂与按需刷新
@@ -273,6 +354,8 @@ final class HealthController: NSObject, NSMenuDelegate {
             onUndoWater: { [weak self] in self?.undoWater() },
             onTriggerEyeBreak: { [weak self] in self?.startBreak(.eye, manual: true) },
             onTriggerStandBreak: { [weak self] in self?.startBreak(.stand, manual: true) },
+            onTestNotification: { [weak self] in self?.sendTestSystemNotification() },
+            onOpenNotificationSettings: { [weak self] in self?.openSystemNotificationSettings() },
             onUpdateSettings: { [weak self] mutate in self?.updateSettings(mutate) }
         )
         healthPageView = view
@@ -339,11 +422,20 @@ final class HealthController: NSObject, NSMenuDelegate {
         mutate(&next)
         guard next != settings else { return }
         let enabledChanged = next.isEnabled != settings.isEnabled
+        let notifTurnedOn = next.systemNotificationEnabled && !settings.systemNotificationEnabled
         settings = next
         settings.save()
         if enabledChanged && !settings.isEnabled {
             dismissOverlay(animated: true)
+            dismissBanner(animated: true)
             activeBreak = nil
+        }
+        if !settings.smartPauseEnabled {
+            isMeetingDeferred = false
+        }
+        if notifTurnedOn {
+            configureSystemNotifications()
+            requestSystemNotificationAuthorization()
         }
         syncTimerAndMenuBar()
         emitSnapshot(forceUI: true)
@@ -425,19 +517,32 @@ final class HealthController: NSObject, NSMenuDelegate {
 
         if !manual && settings.reminderStyle == .gentle {
             if kind == .eye {
-                ToastCenter.shared.show(
-                    L("护眼时间到 · 远眺 20 秒", "Eye rest · Look away for 20s"),
-                    detail: L("看 6 米外景物并缓慢眨眼几次", "Focus 20 ft away and blink slowly"),
-                    style: .info,
-                    duration: 6.0
+                let title = L("护眼时间到 · 远眺 20 秒", "Eye rest · Look away for 20s")
+                let detail = L("看 6 米外景物并缓慢眨眼几次", "Focus 20 ft away and blink slowly")
+                deliverReminderNotification(
+                    identifier: "health.eye",
+                    categoryIdentifier: Self.eyeCategoryID,
+                    title: title,
+                    body: detail,
+                    fallbackSymbol: "eye.fill",
+                    fallbackAccent: NSColor(srgbRed: 48 / 255, green: 158 / 255, blue: 152 / 255, alpha: 1),
+                    fallbackActionTitle: L("打开倒计时", "Start Timer"),
+                    fallbackAction: { [weak self] in self?.startBreak(.eye, manual: true) },
+                    fallbackDuration: 8.0
                 )
             } else {
                 let tip = currentStandTip()
-                ToastCenter.shared.show(
-                    L("已连续久坐 \(max(1, continuousSitSeconds / 60)) 分钟，起身走走", "Sitting for \(max(1, continuousSitSeconds / 60))m — stand up"),
-                    detail: tip,
-                    style: .warning,
-                    duration: 8.0
+                let title = L("已连续久坐 \(max(1, continuousSitSeconds / 60)) 分钟，起身走走", "Sitting for \(max(1, continuousSitSeconds / 60))m — stand up")
+                deliverReminderNotification(
+                    identifier: "health.stand",
+                    categoryIdentifier: Self.standCategoryID,
+                    title: title,
+                    body: tip,
+                    fallbackSymbol: "figure.walk",
+                    fallbackAccent: NSColor(srgbRed: 214 / 255, green: 138 / 255, blue: 42 / 255, alpha: 1),
+                    fallbackActionTitle: L("开始 2 分钟", "Start 2m"),
+                    fallbackAction: { [weak self] in self?.startBreak(.stand, manual: true) },
+                    fallbackDuration: 10.0
                 )
             }
             if kind == .eye {
@@ -451,6 +556,21 @@ final class HealthController: NSObject, NSMenuDelegate {
             activeBreak = nil
             emitSnapshot()
             return
+        }
+
+        if !manual && settings.systemNotificationEnabled {
+            let title = kind == .eye
+                ? L("护眼时间到 · 20-20-20", "Eye Rest · 20-20-20")
+                : L("起身减压 · 已连坐 \(max(1, continuousSitSeconds / 60)) 分钟", "Stand Break · Sitting \(max(1, continuousSitSeconds / 60))m")
+            let body = kind == .eye
+                ? L("请远眺 6 米外景物 20 秒，放松双眼焦距。", "Look 20 ft away for 20 seconds to relax eye strain.")
+                : L("起身缓慢走动 2 分钟，减轻下背与坐骨神经压力。", "Stand and walk gently for 2 minutes to relieve lower back tension.")
+            postSystemNotificationOnly(
+                identifier: kind == .eye ? "health.eye.overlay" : "health.stand.overlay",
+                categoryIdentifier: kind == .eye ? Self.eyeCategoryID : Self.standCategoryID,
+                title: title,
+                body: body
+            )
         }
 
         showOverlay(for: kind, duration: duration)
@@ -532,7 +652,9 @@ final class HealthController: NSObject, NSMenuDelegate {
 
     private func syncTimerAndMenuBar() {
         if settings.isEnabled && !isHeadlessTest {
+            beginTimerActivity()
             if tickTimer == nil {
+                lastTickDate = Date()
                 let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
                     self?.tick()
                 }
@@ -547,12 +669,23 @@ final class HealthController: NSObject, NSMenuDelegate {
         } else {
             tickTimer?.invalidate()
             tickTimer = nil
+            lastTickDate = nil
+            endTimerActivity()
             removeMenuBarItem()
         }
     }
 
     private func tick() {
         let now = Date()
+        let deltaSeconds: Int
+        if let prev = lastTickDate {
+            let rawDelta = now.timeIntervalSince(prev)
+            // 防止系统短暂卡顿或 App Nap 节流导致计时严重偏慢，同时截断休眠后的大跳变
+            deltaSeconds = max(1, min(60, Int(rawDelta.rounded())))
+        } else {
+            deltaSeconds = 1
+        }
+        lastTickDate = now
         rolloverIfNeeded(date: now)
 
         if let until = pausedUntil, now >= until {
@@ -561,8 +694,8 @@ final class HealthController: NSObject, NSMenuDelegate {
         }
 
         if activeBreak != nil {
-            activeBreakElapsedSeconds += 1
-            activeBreakRemainingSeconds = max(0, activeBreakRemainingSeconds - 1)
+            activeBreakElapsedSeconds += deltaSeconds
+            activeBreakRemainingSeconds = max(0, activeBreakRemainingSeconds - deltaSeconds)
             let idleNow = currentSystemIdleSeconds()
             overlayWindow?.update(
                 remainingSeconds: activeBreakRemainingSeconds,
@@ -586,17 +719,18 @@ final class HealthController: NSObject, NSMenuDelegate {
 
         let idleSeconds = currentSystemIdleSeconds()
         let meetingOrFullscreen = settings.smartPauseEnabled && checkMeetingOrPresentationActive(now: now)
-        processTick(idleSeconds: idleSeconds, isMeetingOrFullscreen: meetingOrFullscreen, now: now)
+        processTick(idleSeconds: idleSeconds, isMeetingOrFullscreen: meetingOrFullscreen, now: now, deltaSeconds: deltaSeconds)
     }
 
-    /// 可被单元测试直接调用的纯逻辑步进函数（步长 1 秒）。
-    func processTick(idleSeconds: TimeInterval, isMeetingOrFullscreen: Bool, now: Date = Date()) {
+    /// 可被单元测试直接调用的纯逻辑步进函数（支持墙钟增量 deltaSeconds）。
+    func processTick(idleSeconds: TimeInterval, isMeetingOrFullscreen: Bool, now: Date = Date(), deltaSeconds: Int = 1) {
         rolloverIfNeeded(date: now)
         isMeetingDeferred = isMeetingOrFullscreen
+        let step = max(1, deltaSeconds)
 
         if settings.smartPauseEnabled {
-            // 离开电脑 >= 20 秒：自然护眼
-            if idleSeconds >= TimeInterval(settings.eyeDurationSeconds) {
+            // 离开键鼠 >= 60 秒才视为自然护眼，避免看代码/文档 20 秒就清零计时
+            if idleSeconds >= Self.naturalEyeAwaySeconds {
                 if !idleAutoResetEyeHandled {
                     if eyeElapsedSeconds >= 180 {
                         if eyeElapsedSeconds >= max(60, settings.eyeIntervalMinutes * 60 - 180) {
@@ -612,8 +746,8 @@ final class HealthController: NSObject, NSMenuDelegate {
                 idleAutoResetEyeHandled = false
             }
 
-            // 离开电脑 >= 90 秒：自然起身减压
-            if idleSeconds >= 90 {
+            // 离开键鼠 >= 180 秒（3 分钟）才视为自然起身离座
+            if idleSeconds >= Self.naturalStandAwaySeconds {
                 if !idleAutoResetStandHandled {
                     if standElapsedSeconds >= 600 {
                         stats.standBreaksCompleted += 1
@@ -631,11 +765,11 @@ final class HealthController: NSObject, NSMenuDelegate {
             }
         }
 
-        // 活跃使用中：累计时间
-        eyeElapsedSeconds += 1
-        standElapsedSeconds += 1
-        continuousSitSeconds += 1
-        waterElapsedSeconds += 1
+        // 活跃使用中：按真实墙钟增量累计
+        eyeElapsedSeconds += step
+        standElapsedSeconds += step
+        continuousSitSeconds += step
+        waterElapsedSeconds += step
 
         let sitMinutes = continuousSitSeconds / 60
         if sitMinutes > stats.longestSitMinutes {
@@ -648,17 +782,20 @@ final class HealthController: NSObject, NSMenuDelegate {
            now.timeIntervalSince(started) >= 15, eyeElapsedSeconds >= 300 {
             didNudgeCurrentBuild = true
             if !isHeadlessTest {
-                ToastCenter.shared.show(
-                    L("正在构建 · 顺便护眼 20 秒", "Building · Quick 20s eye rest"),
-                    detail: L("远眺窗外并完整眨眼几次，减轻散光疲劳", "Look away and blink slowly while the build finishes"),
-                    style: .info,
-                    duration: 5.5
+                deliverReminderNotification(
+                    identifier: "health.build.eye",
+                    categoryIdentifier: Self.eyeCategoryID,
+                    title: L("正在构建 · 顺便护眼 20 秒", "Building · Quick 20s eye rest"),
+                    body: L("远眺窗外并完整眨眼几次，减轻散光疲劳", "Look away and blink slowly while the build finishes"),
+                    fallbackSymbol: "eye.fill",
+                    fallbackAccent: NSColor(srgbRed: 48 / 255, green: 158 / 255, blue: 152 / 255, alpha: 1),
+                    fallbackDuration: 6.0
                 )
             }
         }
 
-        // 会议或全屏演示时顺延，不打断
-        if isMeetingOrFullscreen {
+        // 会议或全屏演示时顺延，不打断（仅在开启免打扰规则时生效）
+        if settings.smartPauseEnabled && isMeetingOrFullscreen {
             emitSnapshot()
             return
         }
@@ -678,11 +815,17 @@ final class HealthController: NSObject, NSMenuDelegate {
         if waterElapsedSeconds >= waterInterval && stats.waterMl < settings.waterGoalMl {
             waterElapsedSeconds = 0
             if !isHeadlessTest {
-                ToastCenter.shared.show(
-                    L("该喝口水了", "Time for a sip of water"),
-                    detail: L("今日已喝 \(stats.waterMl) / \(settings.waterGoalMl) ml，顺便起身接水活动一下", "Today: \(stats.waterMl) / \(settings.waterGoalMl) ml — great excuse to stand up"),
-                    style: .info,
-                    duration: 5.0
+                let cupMl = settings.waterCupMl
+                deliverReminderNotification(
+                    identifier: "health.water",
+                    categoryIdentifier: Self.waterCategoryID,
+                    title: L("该喝口水了", "Time for a sip of water"),
+                    body: L("今日已喝 \(stats.waterMl) / \(settings.waterGoalMl) ml，顺便起身接水活动一下", "Today: \(stats.waterMl) / \(settings.waterGoalMl) ml — great excuse to stand up"),
+                    fallbackSymbol: "drop.fill",
+                    fallbackAccent: NSColor(srgbRed: 46 / 255, green: 138 / 255, blue: 224 / 255, alpha: 1),
+                    fallbackActionTitle: L("喝水 +\(cupMl)ml", "Drink +\(cupMl)ml"),
+                    fallbackAction: { [weak self] in self?.logWater() },
+                    fallbackDuration: 8.0
                 )
             }
         }
@@ -706,15 +849,11 @@ final class HealthController: NSObject, NSMenuDelegate {
         return CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyEvent)
     }
 
+    /// 仅包含纯粹的音视频会议软件，避免日常聊天/文档办公软件（飞书、钉钉、Teams 等）前台时误判拦截提醒。
     private static let meetingBundleIdentifiers: Set<String> = [
         "us.zoom.xos",
-        "com.microsoft.teams",
-        "com.microsoft.teams2",
         "com.apple.FaceTime",
         "com.tencent.meeting",
-        "com.alibaba.DingTalkMac",
-        "com.bytedance.lark",
-        "com.electron.lark",
         "com.cisco.webexmeetingsapp",
     ]
 
@@ -736,22 +875,30 @@ final class HealthController: NSObject, NSMenuDelegate {
         return cachedFullscreenActive
     }
 
+    /// 仅检查当前前台应用是否真正处于原生全屏（覆盖菜单栏），避免壁纸工具/普通最大化窗口误判。
     private static func isOtherAppFullscreen() -> Bool {
+        guard let frontApp = NSWorkspace.shared.frontmostApplication else { return false }
+        let frontPID = frontApp.processIdentifier
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        guard frontPID != selfPID else { return false }
+        let ignoredOwners: Set<String> = ["Finder", "Window Server", "Dock"]
+        if let name = frontApp.localizedName, ignoredOwners.contains(name) { return false }
+
         guard let options = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
-              let screen = NSScreen.main else {
+              !NSScreen.screens.isEmpty else {
             return false
         }
-        let screenBounds = screen.frame
-        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let screenSizes = NSScreen.screens.map(\.frame.size)
         for info in options {
-            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t, ownerPID == frontPID,
+                  let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
                   let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
-                  let rect = CGRect(dictionaryRepresentation: boundsDict),
-                  let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t,
-                  ownerPID != selfPID,
-                  let ownerName = info[kCGWindowOwnerName as String] as? String,
-                  ownerName != "Finder", ownerName != "Window Server", ownerName != "Dock" else { continue }
-            if abs(rect.width - screenBounds.width) < 2 && abs(rect.height - screenBounds.height) < 2 {
+                  let rect = CGRect(dictionaryRepresentation: boundsDict) else { continue }
+            // 原生全屏窗口会覆盖菜单栏（CG 坐标系下贴近屏幕顶边且完整占满该屏宽高）
+            let matchesAnyScreen = screenSizes.contains { size in
+                abs(rect.width - size.width) < 2 && abs(rect.height - size.height) < 2
+            }
+            if matchesAnyScreen {
                 return true
             }
         }
@@ -797,6 +944,294 @@ final class HealthController: NSObject, NSMenuDelegate {
         guard let panel = overlayWindow else { return }
         overlayWindow = nil
         panel.dismiss(animated: animated)
+    }
+
+    /// 不依赖主窗口可见性的顶层悬浮提醒横幅，解决主窗口关闭/后台时轻柔提醒、喝水提醒静默丢失的问题。
+    private func presentReminderBanner(
+        symbol: String,
+        accent: NSColor,
+        title: String,
+        detail: String?,
+        actionTitle: String? = nil,
+        onAction: (() -> Void)? = nil,
+        duration: TimeInterval = 7.0
+    ) {
+        guard !isHeadlessTest else { return }
+        dismissBanner(animated: false)
+        let banner = HealthFloatingBannerWindow(
+            symbol: symbol,
+            accent: accent,
+            title: title,
+            detail: detail,
+            actionTitle: actionTitle,
+            onAction: { [weak self] in
+                self?.dismissBanner(animated: true)
+                onAction?()
+            },
+            onDismiss: { [weak self] in
+                self?.dismissBanner(animated: true)
+            }
+        )
+        bannerWindow = banner
+        banner.presentAnimated(autoDismissAfter: duration)
+    }
+
+    private func dismissBanner(animated: Bool) {
+        guard let banner = bannerWindow else { return }
+        bannerWindow = nil
+        banner.dismiss(animated: animated)
+    }
+
+    // MARK: - macOS 系统通知（UserNotifications）
+
+    private static let eyeCategoryID = "HEALTH_EYE_REMINDER"
+    private static let standCategoryID = "HEALTH_STAND_REMINDER"
+    private static let waterCategoryID = "HEALTH_WATER_REMINDER"
+
+    private static let actionStartEye = "ACTION_START_EYE"
+    private static let actionStartStand = "ACTION_START_STAND"
+    private static let actionDrinkWater = "ACTION_DRINK_WATER"
+    private static let actionSnoozeEye = "ACTION_SNOOZE_EYE"
+    private static let actionSnoozeStand = "ACTION_SNOOZE_STAND"
+
+    private var canUseUserNotifications: Bool {
+        !isHeadlessTest
+            && Bundle.main.bundleURL.pathExtension == "app"
+            && Bundle.main.bundleIdentifier != nil
+    }
+
+    private func configureSystemNotifications() {
+        guard canUseUserNotifications else { return }
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+
+        let startEye = UNNotificationAction(identifier: Self.actionStartEye, title: L("立即护眼 20 秒", "Start 20s Eye Rest"), options: [.foreground])
+        let snoozeEye = UNNotificationAction(identifier: Self.actionSnoozeEye, title: L("延后 5 分钟", "Snooze 5m"), options: [])
+        let eyeCategory = UNNotificationCategory(identifier: Self.eyeCategoryID, actions: [startEye, snoozeEye], intentIdentifiers: [], options: [])
+
+        let startStand = UNNotificationAction(identifier: Self.actionStartStand, title: L("立即起身 2 分钟", "Start 2m Stand Break"), options: [.foreground])
+        let drinkWater = UNNotificationAction(identifier: Self.actionDrinkWater, title: L("喝水打卡", "Log Water"), options: [])
+        let snoozeStand = UNNotificationAction(identifier: Self.actionSnoozeStand, title: L("延后 5 分钟", "Snooze 5m"), options: [])
+        let standCategory = UNNotificationCategory(identifier: Self.standCategoryID, actions: [startStand, drinkWater, snoozeStand], intentIdentifiers: [], options: [])
+
+        let waterCategory = UNNotificationCategory(identifier: Self.waterCategoryID, actions: [drinkWater], intentIdentifiers: [], options: [])
+        center.setNotificationCategories([eyeCategory, standCategory, waterCategory])
+    }
+
+    func requestSystemNotificationAuthorization(completion: ((Bool) -> Void)? = nil) {
+        guard canUseUserNotifications else {
+            completion?(false)
+            return
+        }
+        let center = UNUserNotificationCenter.current()
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+            DispatchQueue.main.async {
+                completion?(granted)
+            }
+        }
+    }
+
+    func openSystemNotificationSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func sendTestSystemNotification() {
+        guard !isHeadlessTest else { return }
+        configureSystemNotifications()
+        guard canUseUserNotifications else {
+            presentReminderBanner(
+                symbol: "bell.badge.fill",
+                accent: UI.workbenchAccent,
+                title: L("健康提醒测试", "Wellness Reminder Test"),
+                detail: L("当前以非 .app 模式运行，已使用顶层悬浮横幅展示。", "Running outside .app bundle; showing floating banner fallback."),
+                duration: 5.0
+            )
+            return
+        }
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { [weak self] notifSettings in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch notifSettings.authorizationStatus {
+                case .authorized, .provisional:
+                    self.postSystemNotificationRequest(
+                        identifier: "health.test.\(Int(Date().timeIntervalSince1970))",
+                        categoryIdentifier: Self.waterCategoryID,
+                        title: L("健康提醒已就绪", "Wellness Notifications Ready"),
+                        body: L("之后护眼、起身和喝水都会通过 macOS 系统通知提醒你。", "Eye rest, stand breaks, and hydration alerts will arrive as macOS notifications.")
+                    )
+                    ToastCenter.shared.show(L("已发送测试系统通知", "Test system notification sent"), style: .success)
+                case .notDetermined:
+                    self.requestSystemNotificationAuthorization { granted in
+                        if granted {
+                            self.sendTestSystemNotification()
+                        } else {
+                            ToastCenter.shared.show(
+                                L("未授予系统通知权限", "Notification permission not granted"),
+                                detail: L("请在系统设置 → 通知中允许「开发工具箱」", "Allow Developer Toolbox in System Settings → Notifications"),
+                                style: .warning,
+                                duration: 5.0
+                            )
+                        }
+                    }
+                case .denied:
+                    ToastCenter.shared.show(
+                        L("macOS 已关闭开发工具箱的通知权限", "macOS notifications are disabled"),
+                        detail: L("点击「系统通知设置」开启横幅与提示音", "Open System Notification Settings to enable banners & sound"),
+                        style: .warning,
+                        duration: 5.0
+                    )
+                    self.openSystemNotificationSettings()
+                @unknown default:
+                    break
+                }
+            }
+        }
+    }
+
+    private func deliverReminderNotification(
+        identifier: String,
+        categoryIdentifier: String,
+        title: String,
+        body: String,
+        fallbackSymbol: String,
+        fallbackAccent: NSColor,
+        fallbackActionTitle: String? = nil,
+        fallbackAction: (() -> Void)? = nil,
+        fallbackDuration: TimeInterval = 8.0
+    ) {
+        let showFallback = { [weak self] in
+            self?.presentReminderBanner(
+                symbol: fallbackSymbol,
+                accent: fallbackAccent,
+                title: title,
+                detail: body,
+                actionTitle: fallbackActionTitle,
+                onAction: fallbackAction,
+                duration: fallbackDuration
+            )
+        }
+        guard settings.systemNotificationEnabled, canUseUserNotifications else {
+            showFallback()
+            return
+        }
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { [weak self] notifSettings in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch notifSettings.authorizationStatus {
+                case .authorized, .provisional:
+                    self.postSystemNotificationRequest(
+                        identifier: "\(identifier).\(Int(Date().timeIntervalSince1970))",
+                        categoryIdentifier: categoryIdentifier,
+                        title: title,
+                        body: body
+                    )
+                case .notDetermined:
+                    self.requestSystemNotificationAuthorization { granted in
+                        if granted {
+                            self.postSystemNotificationRequest(
+                                identifier: "\(identifier).\(Int(Date().timeIntervalSince1970))",
+                                categoryIdentifier: categoryIdentifier,
+                                title: title,
+                                body: body
+                            )
+                        } else {
+                            showFallback()
+                        }
+                    }
+                default:
+                    showFallback()
+                }
+            }
+        }
+    }
+
+    private func postSystemNotificationOnly(identifier: String, categoryIdentifier: String, title: String, body: String) {
+        guard settings.systemNotificationEnabled, canUseUserNotifications else { return }
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { [weak self] notifSettings in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if notifSettings.authorizationStatus == .authorized || notifSettings.authorizationStatus == .provisional {
+                    self.postSystemNotificationRequest(
+                        identifier: "\(identifier).\(Int(Date().timeIntervalSince1970))",
+                        categoryIdentifier: categoryIdentifier,
+                        title: title,
+                        body: body
+                    )
+                }
+            }
+        }
+    }
+
+    private func postSystemNotificationRequest(identifier: String, categoryIdentifier: String, title: String, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        content.categoryIdentifier = categoryIdentifier
+        if #available(macOS 12.0, *) {
+            content.interruptionLevel = .timeSensitive
+        }
+        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound])
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else {
+                completionHandler()
+                return
+            }
+            switch response.actionIdentifier {
+            case Self.actionStartEye:
+                if self.activeBreak != .eye {
+                    self.startBreak(.eye, manual: true)
+                }
+            case Self.actionStartStand:
+                if self.activeBreak != .stand {
+                    self.startBreak(.stand, manual: true)
+                }
+            case Self.actionDrinkWater:
+                self.logWater()
+            case Self.actionSnoozeEye:
+                if self.activeBreak == .eye {
+                    self.snoozeActiveBreak(minutes: 5)
+                } else {
+                    self.eyeElapsedSeconds = max(0, self.settings.eyeIntervalMinutes * 60 - 5 * 60)
+                    self.eyeSnoozeStreak += 1
+                    self.emitSnapshot(forceUI: true)
+                }
+            case Self.actionSnoozeStand:
+                if self.activeBreak == .stand {
+                    self.snoozeActiveBreak(minutes: 5)
+                } else {
+                    self.standElapsedSeconds = max(0, self.settings.standIntervalMinutes * 60 - 5 * 60)
+                    self.standSnoozeStreak += 1
+                    self.emitSnapshot(forceUI: true)
+                }
+            case UNNotificationDefaultActionIdentifier:
+                self.onOpenHealthPage?()
+            default:
+                break
+            }
+            completionHandler()
+        }
     }
 
     // MARK: - 菜单栏快捷入口（按需构建菜单 + 状态变更去重）
@@ -991,10 +1426,17 @@ final class HealthController: NSObject, NSMenuDelegate {
         controller.undoWater()
         guard controller.stats.waterMl == 0, controller.stats.waterCups == 0 else { return false }
 
-        // 2. 空闲 95 秒自动计入起身减压并清空久坐时长
+        // 2. 短暂阅读（空闲 25 秒）不会误清零护眼计时；离开 >= 60 秒重置护眼；离开 >= 180 秒计入起身减压
+        controller.eyeElapsedSeconds = 400
+        controller.processTick(idleSeconds: 25, isMeetingOrFullscreen: false, now: day1, deltaSeconds: 10)
+        guard controller.eyeElapsedSeconds == 410 else { return false }
+
+        controller.processTick(idleSeconds: 65, isMeetingOrFullscreen: false, now: day1)
+        guard controller.eyeElapsedSeconds == 1 else { return false }
+
         controller.standElapsedSeconds = 720
         controller.continuousSitSeconds = 720
-        controller.processTick(idleSeconds: 95, isMeetingOrFullscreen: false, now: day1)
+        controller.processTick(idleSeconds: 185, isMeetingOrFullscreen: false, now: day1)
         guard controller.stats.standBreaksCompleted == 1,
               controller.continuousSitSeconds == 0,
               controller.standElapsedSeconds == 0 else { return false }
@@ -1031,6 +1473,18 @@ final class HealthController: NSObject, NSMenuDelegate {
         guard controller.stats.dateKey == HealthDailyStats.todayKey(from: day2),
               controller.stats.waterMl == 0,
               controller.stats.standBreaksCompleted == 0 else { return false }
+
+        // 7. 忽略免打扰规则时：即使空闲/会议/全屏也不重置、不顺延，照常触发提醒
+        controller.settings.smartPauseEnabled = false
+        controller.eyeElapsedSeconds = 20 * 60 - 1
+        controller.processTick(idleSeconds: 200, isMeetingOrFullscreen: true, now: day2)
+        guard controller.activeBreak == .eye else { return false }
+        controller.skipActiveBreak()
+
+        // 8. 旧版配置 JSON 向后兼容（缺省 systemNotificationEnabled 默认为 true）
+        let legacyJSON = #"{"isEnabled":true,"showMenuBarItem":true,"eyeIntervalMinutes":20,"eyeDurationSeconds":20,"standIntervalMinutes":35,"standDurationSeconds":120,"waterGoalMl":2000,"waterCupMl":250,"waterReminderMinutes":50,"reminderStyle":"overlay","smartPauseEnabled":true,"buildBreakEnabled":true}"#
+        guard let decoded = try? JSONDecoder().decode(HealthSettings.self, from: Data(legacyJSON.utf8)),
+              decoded.systemNotificationEnabled else { return false }
 
         return formatClock(125) == "02:05"
     }
@@ -1086,7 +1540,7 @@ private final class HealthBreakOverlayWindow: NSPanel {
             defer: false
         )
 
-        level = .floating
+        level = .statusBar
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
@@ -1275,5 +1729,237 @@ private final class HealthBreakOverlayWindow: NSPanel {
         }, completionHandler: {
             self.orderOut(nil)
         })
+    }
+}
+
+// MARK: - 独立顶层悬浮提醒横幅（主窗口关闭/后台时依然可见）
+
+private final class HealthFloatingBannerWindow: NSPanel {
+    private let cardView: HealthBannerCardView
+    private var dismissTimer: Timer?
+    private var remainingDuration: TimeInterval = 7.0
+    private let onDismissHandler: () -> Void
+    private var isDismissing = false
+
+    init(
+        symbol: String,
+        accent: NSColor,
+        title: String,
+        detail: String?,
+        actionTitle: String?,
+        onAction: (() -> Void)?,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.onDismissHandler = onDismiss
+        self.cardView = HealthBannerCardView(
+            symbol: symbol,
+            accent: accent,
+            title: title,
+            detail: detail,
+            actionTitle: actionTitle,
+            onAction: onAction,
+            onClose: onDismiss,
+            onHoverChange: { _ in }
+        )
+
+        super.init(
+            contentRect: NSRect(x: 0, y: 0, width: 356, height: 84),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+
+        level = .statusBar
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        hidesOnDeactivate = false
+
+        cardView.onHoverChange = { [weak self] hovering in
+            if hovering {
+                self?.pauseAutoDismiss()
+            } else {
+                self?.scheduleAutoDismiss(after: 2.5)
+            }
+        }
+
+        contentView = cardView
+        cardView.layoutSubtreeIfNeeded()
+        let fitting = cardView.fittingSize
+        let width = max(320, min(380, ceil(fitting.width)))
+        let height = max(68, ceil(fitting.height))
+
+        let mouseLocation = NSEvent.mouseLocation
+        let targetScreen = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        let visible = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let origin = NSPoint(x: visible.maxX - width - 16, y: visible.maxY - height - 14)
+        setFrame(NSRect(origin: origin, size: NSSize(width: width, height: height)), display: false)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    deinit {
+        dismissTimer?.invalidate()
+        dismissTimer = nil
+    }
+
+    func presentAnimated(autoDismissAfter duration: TimeInterval) {
+        remainingDuration = max(2.0, duration)
+        alphaValue = 0
+        orderFrontRegardless()
+
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            alphaValue = 1
+        } else {
+            let finalFrame = frame
+            var startFrame = finalFrame
+            startFrame.origin.y += 10
+            setFrame(startFrame, display: false)
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.24
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                animator().alphaValue = 1
+                animator().setFrame(finalFrame, display: true)
+            }
+        }
+
+        scheduleAutoDismiss(after: remainingDuration)
+    }
+
+    private func pauseAutoDismiss() {
+        dismissTimer?.invalidate()
+        dismissTimer = nil
+    }
+
+    private func scheduleAutoDismiss(after delay: TimeInterval) {
+        dismissTimer?.invalidate()
+        dismissTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            self?.onDismissHandler()
+        }
+    }
+
+    func dismiss(animated: Bool) {
+        guard !isDismissing else { return }
+        isDismissing = true
+        dismissTimer?.invalidate()
+        dismissTimer = nil
+
+        guard animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            orderOut(nil)
+            return
+        }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            animator().alphaValue = 0
+        }, completionHandler: {
+            self.orderOut(nil)
+        })
+    }
+}
+
+private final class HealthBannerCardView: NSView {
+    var onHoverChange: (Bool) -> Void
+    private var trackingAreaRef: NSTrackingArea?
+    override var wantsUpdateLayer: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    init(
+        symbol: String,
+        accent: NSColor,
+        title: String,
+        detail: String?,
+        actionTitle: String?,
+        onAction: (() -> Void)?,
+        onClose: @escaping () -> Void,
+        onHoverChange: @escaping (Bool) -> Void
+    ) {
+        self.onHoverChange = onHoverChange
+        super.init(frame: .zero)
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+
+        let badge = IconBadge(symbol: symbol, tint: accent, size: 28)
+        let titleLabel = UI.label(title, size: 13, weight: .semibold)
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.lineBreakMode = .byTruncatingTail
+
+        let closeBtn = ActionButton("", symbol: "xmark", style: .icon, handler: onClose)
+        closeBtn.toolTip = L("关闭", "Dismiss")
+
+        let headerRow = UI.hstack([titleLabel, UI.spacer(), closeBtn], spacing: 6)
+        var textViews: [NSView] = [headerRow]
+
+        if let detail, !detail.isEmpty {
+            let detailLabel = NSTextField(wrappingLabelWithString: detail)
+            detailLabel.font = .systemFont(ofSize: 11.5)
+            detailLabel.textColor = .secondaryLabelColor
+            detailLabel.maximumNumberOfLines = 2
+            detailLabel.preferredMaxLayoutWidth = 260
+            textViews.append(detailLabel)
+        }
+
+        if let actionTitle, let onAction {
+            let actionBtn = ActionButton(actionTitle, style: .prominent, handler: onAction)
+            let actionRow = UI.hstack([actionBtn, UI.spacer()], spacing: 0)
+            textViews.append(actionRow)
+        }
+
+        let contentStack = UI.vstack(textViews, spacing: 6)
+        let mainRow = UI.hstack([badge, contentStack], spacing: 10)
+        mainRow.alignment = .top
+        mainRow.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 12)
+        mainRow.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(mainRow)
+
+        NSLayoutConstraint.activate([
+            mainRow.leadingAnchor.constraint(equalTo: leadingAnchor),
+            mainRow.trailingAnchor.constraint(equalTo: trailingAnchor),
+            mainRow.topAnchor.constraint(equalTo: topAnchor),
+            mainRow.bottomAnchor.constraint(equalTo: bottomAnchor),
+            widthAnchor.constraint(greaterThanOrEqualToConstant: 320),
+            widthAnchor.constraint(lessThanOrEqualToConstant: 380),
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChange(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverChange(false)
+    }
+
+    override func updateLayer() {
+        guard let layer else { return }
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        layer.cornerRadius = 14
+        layer.cornerCurve = .continuous
+        layer.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(reduceTransparency ? 1.0 : 0.96).cgColor
+        layer.borderWidth = increaseContrast ? 1.5 : 1
+        layer.borderColor = NSColor.separatorColor.withAlphaComponent(increaseContrast ? 0.65 : 0.34).cgColor
+        layer.shadowColor = NSColor.black.cgColor
+        layer.shadowOpacity = 0.22
+        layer.shadowRadius = 16
+        layer.shadowOffset = CGSize(width: 0, height: -5)
     }
 }

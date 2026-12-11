@@ -66,6 +66,9 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     private var menuBarClickHintLabel: NSTextField?
     private var menuBarStatusBadgePicker: MagneticSegmentedControl?
     private var menuBarHealthToggle: LiquidToggle?
+    private var settingsHealthSystemNotifToggle: LiquidToggle?
+    private var settingsHealthDndPicker: MagneticSegmentedControl?
+    private var settingsHealthDndHintLabel: NSTextField?
     private var isSyncingMenuBarControls = false
     private let frostedBackground = NSVisualEffectView()
     private let contentBackground = NSVisualEffectView()
@@ -102,6 +105,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         healthController.onOpenHealthPage = { [weak self] in self?.openPage(.health) }
         healthController.onSettingsChanged = { [weak self] _ in
             self?.syncMenuBarSettingsUI()
+            self?.syncHealthSettingsUI()
         }
         healthController.start()
 
@@ -747,6 +751,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         if page == .settings {
             updateLoginControls()
             syncMenuBarSettingsUI()
+            syncHealthSettingsUI()
         }
         if page == .health { healthController.refreshUI() }
         if page == .wireless && !CommandLine.arguments.contains("--check") && !CommandLine.arguments.contains("--snapshot") {
@@ -847,6 +852,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         case .settings:
             stack.addFullWidth(makeSettingsLoginCard())
             stack.addFullWidth(makeSettingsMenuBarCard())
+            stack.addFullWidth(makeSettingsHealthCard())
             stack.addFullWidth(makeSettingsPreferencesCard())
             stack.addFullWidth(makeSettingsInfoCard())
         case .logs:
@@ -1235,6 +1241,83 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             showHealth: healthVisible,
             healthCountdown: healthCountdown
         )
+    }
+
+    private func makeSettingsHealthCard() -> Card {
+        let card = Card(spacing: 12)
+        card.addFullWidth(UI.cardHeader(
+            symbol: "bell.badge.fill",
+            title: L("健康提醒与免打扰", "Wellness Notifications & DND"),
+            detail: L("通过 macOS 系统通知提醒护眼、起身与喝水，并可自由开启或忽略免打扰规则。", "Deliver eye, stand, and hydration alerts via macOS system notifications, and toggle or ignore DND rules.")
+        ))
+
+        let notifToggle = LiquidToggle(
+            title: L("发送 macOS 系统通知（含提示音与快捷操作）", "Send macOS system notifications (with sound & quick actions)"),
+            isOn: healthController.settings.systemNotificationEnabled,
+            trailingSwitch: true
+        ) { [weak self] isOn in
+            guard let self, !self.isSyncingMenuBarControls else { return }
+            self.healthController.updateSettings { $0.systemNotificationEnabled = isOn }
+        }
+        notifToggle.bezelColor = UI.workbenchAccent
+        settingsHealthSystemNotifToggle = notifToggle
+        card.addFullWidth(notifToggle)
+
+        let testBtn = ActionButton(L("测试系统通知", "Test Notification"), symbol: "bell.badge") { [weak self] in
+            self?.healthController.sendTestSystemNotification()
+        }
+        let sysSettingsBtn = ActionButton(L("系统通知设置…", "System Settings…"), symbol: "gearshape") { [weak self] in
+            self?.healthController.openSystemNotificationSettings()
+        }
+        card.addFullWidth(UI.hstack([
+            UI.note(L("未授权时将自动降级为屏幕右上角顶层悬浮横幅", "Automatically falls back to a top-right floating banner if denied"), size: 11.5),
+            UI.spacer(),
+            testBtn,
+            sysSettingsBtn,
+        ], spacing: 8))
+
+        card.addFullWidth(UI.separator())
+
+        let dndPicker = MagneticSegmentedControl(
+            labels: [L("开启免打扰", "Enabled"), L("忽略免打扰", "Ignore DND")],
+            selected: healthController.settings.smartPauseEnabled ? 0 : 1
+        ) { [weak self] index in
+            guard let self, !self.isSyncingMenuBarControls else { return }
+            let enableDnd = (index == 0)
+            self.healthController.updateSettings { $0.smartPauseEnabled = enableDnd }
+            ToastCenter.shared.show(
+                enableDnd ? L("已开启免打扰规则", "DND rules enabled") : L("已忽略免打扰规则", "DND rules ignored"),
+                detail: enableDnd
+                    ? L("离座自动重置，会议 / 原生全屏时自动顺延", "Auto-resets when away; defers during meetings / fullscreen")
+                    : L("到点将直接提醒，不再因离座、会议或全屏跳过", "Reminders will fire on schedule without skipping"),
+                style: .info
+            )
+        }
+        dndPicker.selectedSegmentBezelColor = UI.workbenchAccent
+        settingsHealthDndPicker = dndPicker
+        card.addFullWidth(settingsRow(L("免打扰规则", "Do Not Disturb rules"), control: dndPicker))
+
+        let dndHint = UI.note("", size: 11.5)
+        settingsHealthDndHintLabel = dndHint
+        card.addFullWidth(dndHint)
+
+        syncHealthSettingsUI()
+        return card
+    }
+
+    private func syncHealthSettingsUI() {
+        isSyncingMenuBarControls = true
+        defer { isSyncingMenuBarControls = false }
+
+        let s = healthController.settings
+        settingsHealthSystemNotifToggle?.state = s.systemNotificationEnabled ? .on : .off
+        settingsHealthSystemNotifToggle?.isEnabled = s.isEnabled
+        settingsHealthDndPicker?.selectedSegment = s.smartPauseEnabled ? 0 : 1
+        settingsHealthDndPicker?.isEnabled = s.isEnabled
+        settingsHealthDndHintLabel?.stringValue = s.smartPauseEnabled
+            ? L("开启免打扰：离开键鼠（60s / 3m）自动重置计时，Zoom / 腾讯会议 / 原生全屏时顺延。", "Enabled: auto-resets when away (60s / 3m) and defers during Zoom, Tencent Meeting, or native fullscreen.")
+            : L("已忽略免打扰：无论是否离座、开会或全屏，到点都会准时发通知提醒。", "Ignoring DND: reminders fire on schedule regardless of idle time, meetings, or fullscreen.")
+        settingsHealthDndHintLabel?.alphaValue = s.isEnabled ? 1.0 : 0.55
     }
 
     private func updateStatusBarAppearance() {
@@ -1986,8 +2069,10 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
               menuBarIconPicker != nil,
               menuBarClickActionPicker != nil,
               menuBarStatusBadgePicker != nil,
-              menuBarHealthToggle != nil else {
-            print("菜单栏设置卡片控件未初始化")
+              menuBarHealthToggle != nil,
+              settingsHealthSystemNotifToggle != nil,
+              settingsHealthDndPicker != nil else {
+            print("菜单栏或健康提醒设置卡片控件未初始化")
             exit(1)
         }
         MenuBarPreferences.iconStyle = .toolbox
