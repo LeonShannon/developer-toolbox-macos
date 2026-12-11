@@ -2,6 +2,11 @@
 
 [简体中文](CHANGELOG.md) | English | [Back to README](README.en.md)
 
+## 2026-12-11
+
+- **Wellness Assistant (20-20-20 Eye Rest, Stand Breaks & Hydration)**: Added the **Wellness** page under the sidebar **WELLNESS** section with three progress rings and eye/sciatica-friendly tips (all timers and stats stay local); supports build-time eye nudges on builds > 15s, Smart Pause (auto-reset on idle, defer during Zoom, Tencent Meeting, or native fullscreen, or Ignore DND), and macOS system notifications with quick actions plus automatic top-right floating banner and sound fallback when delivery fails or banner style is disabled.
+- **Menu Bar Customization & Live Preview**: Added a live menu bar preview strip in Settings to toggle main icon visibility, choose from 5 icon styles (Terminal / Toolbox / Build / Package / Dev), configure left-click behavior (Open Window / Quick Menu), show Task State or Device Count badges, and open a status bar quick menu.
+
 ## 2026-12-08
 
 - **Titlebar Double-Click Zoom & Common macOS Shortcuts**: Fixed double-clicking the top bar failing to zoom/restore (prevented paired `mouseUp` double-toggle with native titlebar, matched full run-bar height, and excluded non-draggable controls); localized all menu bar items and added common macOS shortcuts (`⌃⌘F` Full Screen, `⌘.` Stop Task, `⌘K` Clear Output/Logs, `⌘O` Add Project, `⇧⌘[`/`⇧⌘]` Previous/Next Page, `⇧⌘D` Toggle Light/Dark, `⌘0` Reset Window Size, `⌘Z`/`⇧⌘Z` Undo/Redo, `⌥⌘H` Hide Others).
