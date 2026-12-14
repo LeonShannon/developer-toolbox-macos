@@ -451,13 +451,12 @@ enum Tool: String, CaseIterable {
 // MARK: - 页面
 
 enum Page: Int, CaseIterable {
-    case build, screenshot, logs, cleanup, upload, settings, cacheCleanup
+    case build, logs, cleanup, upload, settings, cacheCleanup
     case wireless, health
 
     var title: String {
         switch self {
         case .build: "打包与运行"
-        case .screenshot: "手机截图"
         case .logs: "设备日志"
         case .wireless: "无线设备"
         case .health: "健康助手"
@@ -470,7 +469,6 @@ enum Page: Int, CaseIterable {
 
     private static let englishTitles: [Page: String] = [
         .build: "Build & Run",
-        .screenshot: "Screenshot",
         .logs: "Device Logs",
         .wireless: "Wireless Devices",
         .health: "Wellness",
@@ -487,7 +485,6 @@ enum Page: Int, CaseIterable {
     var subtitle: String {
         switch self {
         case .build: "选择平台和包型生成安装包。要安装并启动，请使用顶部运行栏。"
-        case .screenshot: "选择设备后截图，图片会自动复制到剪贴板。"
         case .logs: "实时查看 logcat / hilog，支持组合筛选与收藏。"
         case .wireless: "扫描局域网无线调试设备，一键连接或将 USB 设备切换为无线模式。"
         case .health: "20-20-20 护眼、久坐起身减压与喝水打卡，贴合编码与构建节奏。"
@@ -500,7 +497,6 @@ enum Page: Int, CaseIterable {
 
     private static let englishSubtitles: [Page: String] = [
         .build: "Pick a platform and build variant. Use the top bar to install and launch on a device.",
-        .screenshot: "Pick a connected device to capture its screen directly to your clipboard.",
         .logs: "Stream live logcat / hilog with combined filters and saved bookmarks.",
         .wireless: "Scan LAN wireless debugging devices, connect in one click, or switch USB devices to Wi-Fi.",
         .health: "20-20-20 eye rest, sciatica-friendly stand breaks, and hydration tracking tuned to your coding flow.",
@@ -517,7 +513,6 @@ enum Page: Int, CaseIterable {
     var symbol: String {
         switch self {
         case .build: "hammer.fill"
-        case .screenshot: "camera.viewfinder"
         case .logs: "list.bullet.rectangle.fill"
         case .wireless: "wifi"
         case .health: "heart.fill"
@@ -531,7 +526,6 @@ enum Page: Int, CaseIterable {
     var tint: NSColor {
         switch self {
         case .build: .systemGreen
-        case .screenshot: .systemPurple
         case .logs: .systemIndigo
         case .wireless: .systemBlue
         case .health: .systemPink
@@ -556,7 +550,7 @@ enum Page: Int, CaseIterable {
     /// 侧栏排列：分组标题与页面。
     static let sidebarLayout: [(section: String, pages: [Page])] = [
         ("构建与发布", [.build, .upload]),
-        ("设备", [.screenshot, .logs, .wireless]),
+        ("设备", [.logs, .wireless]),
         ("健康", [.health]),
         ("维护", [.cleanup, .cacheCleanup, .settings]),
     ]

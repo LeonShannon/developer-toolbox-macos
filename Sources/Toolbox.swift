@@ -29,9 +29,11 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     private let runBuildPicker = MagneticSegmentedControl(labels: ["Debug", "Release"])
     private var brandIcon: IconBadge?
     private var refreshButton: ActionButton?
+    private var screenshotButton: ActionButton?
     private var runButton: ActionButton?
     private let runStatus = UI.label("", size: 11, color: .secondaryLabelColor)
     private var isRefreshingDevices = false
+    private var isCapturingScreenshot = false
 
     // 子模块
     private let runner = ProcessRunner()
@@ -53,10 +55,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     private var activeBuildContext: (platform: ProjectProfile.Platform, projectPath: String, isRelease: Bool)?
     private var reapMinutesPicker: MagneticSegmentedControl?
 
-    // 截图与设置控件
-    private var screenshotDevicePicker: DevicePicker?
-    private var screenshotRefreshButton: ActionButton?
-    private var screenshotCaptureButton: ActionButton?
+    // 设置控件
     private var loginButton: LiquidToggle?
     private var loginStatusLabel: NSTextField?
     private var menuBarPreviewStrip: MenuBarPreviewStrip?
@@ -210,6 +209,11 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         let runItem = file.addItem(withTitle: L("安装并启动", "Install & Launch"), action: #selector(runFromMenu), keyEquivalent: "r")
         runItem.keyEquivalentModifierMask = [.command, .shift]
         runItem.target = self
+        let screenshotItem = file.addItem(withTitle: L("截取当前设备屏幕", "Capture Device Screen"), action: #selector(quickScreenshotFromMenu), keyEquivalent: "s")
+        screenshotItem.keyEquivalentModifierMask = [.command, .shift]
+        screenshotItem.target = self
+        let saveLastShotItem = file.addItem(withTitle: L("保存上次截图到桌面", "Save Last Screenshot to Desktop"), action: #selector(saveLastScreenshotFromMenu), keyEquivalent: "")
+        saveLastShotItem.target = self
         let stopItem = file.addItem(withTitle: L("停止当前任务", "Stop Current Task"), action: #selector(stopCurrentTaskFromMenu), keyEquivalent: ".")
         stopItem.target = self
         file.addItem(.separator())
@@ -301,6 +305,8 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         case #selector(findInLogs): return canFindInLogs
         case #selector(refreshDevices): return !isRefreshingDevices
         case #selector(runFromMenu): return runButton?.isEnabled == true
+        case #selector(quickScreenshotFromMenu): return canCaptureScreenshot
+        case #selector(saveLastScreenshotFromMenu): return !isCapturingScreenshot
         case #selector(stopCurrentTaskFromMenu): return runner.isRunning || currentPage == .logs
         case #selector(clearCurrentOutputFromMenu):
             if currentPage == .logs { return true }
@@ -641,6 +647,14 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         }
         wireless.setAccessibilityIdentifier("run-wireless-devices")
 
+        let screenshot = ActionButton(L("截取当前设备屏幕", "Capture Device Screen"), symbol: "camera.viewfinder", style: .icon) { [weak self] in
+            self?.captureCurrentDeviceScreenshot()
+        }
+        screenshot.setAccessibilityIdentifier("run-capture-screenshot")
+        screenshot.menu = makeScreenshotContextMenu()
+        screenshot.isEnabled = false
+        screenshotButton = screenshot
+
         let run = ActionButton(L("安装并启动", "Install & Launch"), symbol: "play.fill", style: .prominent) { [weak self] in
             guard let self, let command = self.runCommand else { return }
             self.run(command.tool, command.arguments)
@@ -659,6 +673,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             runDevicePicker,
             refresh,
             wireless,
+            screenshot,
             UI.spacer(),
             runBuildPicker,
             run,
@@ -666,9 +681,27 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         bar.setCustomSpacing(16, after: heading)
         bar.setCustomSpacing(4, after: runDevicePicker)
         bar.setCustomSpacing(4, after: refresh)
+        bar.setCustomSpacing(4, after: wireless)
         bar.edgeInsets = NSEdgeInsets(top: 16, left: UI.pageMargin, bottom: 16, right: UI.pageMargin)
         runBarView = bar
         return bar
+    }
+
+    private func makeScreenshotContextMenu() -> NSMenu {
+        let menu = NSMenu()
+        let captureItem = menu.addItem(
+            withTitle: L("截取当前设备屏幕", "Capture Device Screen"),
+            action: #selector(quickScreenshotFromMenu),
+            keyEquivalent: ""
+        )
+        captureItem.target = self
+        let saveItem = menu.addItem(
+            withTitle: L("保存上次截图到桌面", "Save Last Screenshot to Desktop"),
+            action: #selector(saveLastScreenshotFromMenu),
+            keyEquivalent: ""
+        )
+        saveItem.target = self
+        return menu
     }
 
     // MARK: - 侧栏数据源与代理
@@ -819,8 +852,6 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
                 platforms.addFullWidth(makeBuildRow(.harmony))
             }
             stack.addFullWidth(platforms)
-        case .screenshot:
-            stack.addFullWidth(makeScreenshotCard())
         case .wireless:
             stack.addFullWidth(wirelessController.makeContentView())
         case .health:
@@ -958,37 +989,6 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         }
     }
 
-    private func makeScreenshotCard() -> Card {
-        let card = Card()
-
-        let picker = DevicePicker(allowsEmptySelection: false, maxWidth: 420)
-        let refresh = ActionButton("刷新设备", symbol: "arrow.clockwise", style: .icon) { [weak self] in
-            self?.refreshDevices()
-        }
-        screenshotRefreshButton = refresh
-        let capture = ActionButton("截取屏幕", symbol: "camera.fill", style: .prominent) { [weak self] in
-            guard let self, let device = picker.selectedDevice else { return }
-            self.run(.screenshot, [device.platform.rawValue, device.serial])
-        }
-        let save = ActionButton("保存上次截图到桌面", symbol: "square.and.arrow.down") { [weak self] in
-            self?.run(.screenshot, ["--save-last"])
-        }
-        capture.isEnabled = false
-        screenshotDevicePicker = picker
-        screenshotCaptureButton = capture
-
-        let row = UI.hstack([
-            UI.label("目标设备", size: 12, weight: .medium, color: .secondaryLabelColor),
-            picker,
-            refresh,
-            UI.spacer(),
-            capture,
-        ], spacing: 8)
-        card.addFullWidth(row)
-        card.addFullWidth(UI.separator())
-        card.addFullWidth(UI.hstack([UI.note("上次截图"), UI.spacer(), save]))
-        return card
-    }
 
     private func makeBuildHistoryCard() -> Card {
         let card = Card()
@@ -1395,8 +1395,13 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
 
         let shotItem = NSMenuItem(title: L("快速截取当前设备屏幕", "Quick Screenshot"), action: #selector(quickScreenshotFromMenu), keyEquivalent: "")
         shotItem.target = self
-        shotItem.isEnabled = runDevicePicker.selectedDevice != nil && !runner.isRunning
+        shotItem.isEnabled = canCaptureScreenshot
         menu.addItem(shotItem)
+
+        let saveLastShotItem = NSMenuItem(title: L("保存上次截图到桌面", "Save Last Screenshot to Desktop"), action: #selector(saveLastScreenshotFromMenu), keyEquivalent: "")
+        saveLastShotItem.target = self
+        saveLastShotItem.isEnabled = !isCapturingScreenshot
+        menu.addItem(saveLastShotItem)
 
         let refreshItem = NSMenuItem(title: L("刷新设备", "Refresh Devices"), action: #selector(refreshDevices), keyEquivalent: "")
         refreshItem.target = self
@@ -1404,7 +1409,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         menu.addItem(refreshItem)
 
         menu.addItem(.separator())
-        for page in [Page.build, .screenshot, .logs, .wireless, .health] {
+        for page in [Page.build, .logs, .wireless, .health] {
             let item = NSMenuItem(title: page.localizedTitle, action: #selector(openPageFromMenu(_:)), keyEquivalent: "")
             item.target = self
             item.tag = page.rawValue
@@ -1435,10 +1440,104 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         return menu
     }
 
+    private var canCaptureScreenshot: Bool {
+        !isRefreshingDevices && !isCapturingScreenshot && runDevicePicker.selectedDevice != nil
+    }
+
+    private func updateScreenshotButton() {
+        screenshotButton?.isEnabled = canCaptureScreenshot
+        if isCapturingScreenshot {
+            screenshotButton?.toolTip = L("正在截取设备屏幕…", "Capturing device screen…")
+        } else if let device = runDevicePicker.selectedDevice {
+            screenshotButton?.toolTip = L("截取「\(device.label)」屏幕（右键可保存上次截图到桌面）", "Capture screen of \(device.label) (right-click to save last screenshot to Desktop)")
+        } else {
+            screenshotButton?.toolTip = L("截取当前设备屏幕（请先连接设备）", "Capture device screen (connect a device first)")
+        }
+    }
+
+    private func captureCurrentDeviceScreenshot() {
+        guard canCaptureScreenshot, let device = runDevicePicker.selectedDevice else { return }
+        let url = scriptURL(.screenshot)
+        guard FileManager.default.isExecutableFile(atPath: url.path) else {
+            showAlert(L("无法运行手机截图", "Cannot Run Screenshot"), L("请确认脚本存在且可执行。\n\(url.path)", "Make sure the script exists and is executable.\n\(url.path)"))
+            return
+        }
+        isCapturingScreenshot = true
+        screenshotButton?.setRefreshing(true)
+        updateScreenshotButton()
+        let args = [device.platform.rawValue, device.serial]
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (status, output) = Shell.run(url, args)
+            let detailLine = output
+                .split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .last(where: { !$0.isEmpty })
+            DispatchQueue.main.async {
+                self.isCapturingScreenshot = false
+                self.screenshotButton?.setRefreshing(false)
+                self.updateScreenshotButton()
+                if status == 0 {
+                    ToastCenter.shared.show(
+                        L("截图已复制到剪贴板", "Screenshot copied to clipboard"),
+                        detail: device.label,
+                        style: .success
+                    )
+                } else {
+                    ToastCenter.shared.show(
+                        L("截图失败", "Screenshot failed"),
+                        detail: detailLine ?? device.label,
+                        style: .error,
+                        duration: 4.0
+                    )
+                }
+            }
+        }
+    }
+
+    private func saveLastScreenshotToDesktop() {
+        guard !isCapturingScreenshot else { return }
+        let url = scriptURL(.screenshot)
+        guard FileManager.default.isExecutableFile(atPath: url.path) else {
+            showAlert(L("无法运行手机截图", "Cannot Run Screenshot"), L("请确认脚本存在且可执行。\n\(url.path)", "Make sure the script exists and is executable.\n\(url.path)"))
+            return
+        }
+        isCapturingScreenshot = true
+        screenshotButton?.setRefreshing(true)
+        updateScreenshotButton()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (status, output) = Shell.run(url, ["--save-last"])
+            let detailLine = output
+                .split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .last(where: { !$0.isEmpty })
+            DispatchQueue.main.async {
+                self.isCapturingScreenshot = false
+                self.screenshotButton?.setRefreshing(false)
+                self.updateScreenshotButton()
+                if status == 0 {
+                    ToastCenter.shared.show(
+                        L("已保存上次截图到桌面", "Saved last screenshot to Desktop"),
+                        detail: detailLine,
+                        style: .success
+                    )
+                } else {
+                    ToastCenter.shared.show(
+                        L("未能保存上次截图", "Could not save last screenshot"),
+                        detail: detailLine,
+                        style: .warning,
+                        duration: 3.5
+                    )
+                }
+            }
+        }
+    }
+
     @objc private func quickScreenshotFromMenu() {
-        guard let device = runDevicePicker.selectedDevice else { return }
-        openPage(.screenshot)
-        run(.screenshot, [device.platform.rawValue, device.serial])
+        captureCurrentDeviceScreenshot()
+    }
+
+    @objc private func saveLastScreenshotFromMenu() {
+        saveLastScreenshotToDesktop()
     }
 
     private func makeSettingsInfoCard() -> Card {
@@ -1479,6 +1578,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         } else {
             runStatus.stringValue = L("打包 · 安装 · 启动", "Build · Install · Launch")
         }
+        updateScreenshotButton()
     }
 
     private func scriptURL(_ tool: Tool) -> URL {
@@ -1866,9 +1966,6 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         isRefreshingDevices = true
         refreshButton?.isEnabled = false
         refreshButton?.setRefreshing(true)
-        screenshotRefreshButton?.isEnabled = false
-        screenshotRefreshButton?.setRefreshing(true)
-        screenshotCaptureButton?.isEnabled = false
         updateRunButton()
 
         let url = scriptURL(.screenshot)
@@ -1882,8 +1979,6 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
                 self.isRefreshingDevices = false
                 self.refreshButton?.isEnabled = true
                 self.refreshButton?.setRefreshing(false)
-                self.screenshotRefreshButton?.isEnabled = true
-                self.screenshotRefreshButton?.setRefreshing(false)
                 self.brandIcon?.endRefreshing()
                 self.setDevices(result)
                 if showToast {
@@ -1907,9 +2002,6 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
 
         runDevicePicker.reload(list, selected: runDevicePicker.selectedDevice, emptyTitle: emptyTitle)
         updateRunButton()
-
-        screenshotDevicePicker?.reload(list, selected: screenshotDevicePicker?.selectedDevice, emptyTitle: emptyTitle)
-        screenshotCaptureButton?.isEnabled = !list.isEmpty
         updateStatusBarAppearance()
     }
 
@@ -2014,7 +2106,8 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         guard Tool.allCases.map(scriptURL).allSatisfy({ FileManager.default.isExecutableFile(atPath: $0.path) }),
               NSApp.activationPolicy() == .regular,
               window?.isVisible == true,
-              screenshotCaptureButton?.isEnabled == false,
+              screenshotButton?.isEnabled == false,
+              screenshotButton?.menu?.items.count == 2,
               runButton?.isEnabled == false,
               loginButton != nil else { exit(1) }
         guard tabs.numberOfTabViewItems == Page.allCases.count,
@@ -2031,7 +2124,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             }
             guard tabs.selectedTabViewItem?.identifier as? Int == page.rawValue,
                   tabs.selectedTabViewItem?.view?.frame.width ?? 0 > 600,
-                  runDevicePicker.window === window, runButton?.window === window,
+                  runDevicePicker.window === window, runButton?.window === window, screenshotButton?.window === window,
                   let header = runDevicePicker.superview, let body = tabs.superview, header.isDescendant(of: body),
                   header.convert(header.bounds, to: body).minY >= tabs.frame.maxY else {
                 print("侧栏页面布局失败", page, tabs.selectedTabViewItem?.identifier as Any,
@@ -2041,7 +2134,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         }
 
         guard checkShortcut(",", keyCode: 43), currentPage == .settings,
-              checkShortcut("4", keyCode: 21), currentPage == .logs else {
+              checkShortcut("3", keyCode: 20), currentPage == .logs else {
             print("工具菜单快捷键检查失败")
             exit(1)
         }
@@ -2171,8 +2264,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         window?.contentView?.layoutSubtreeIfNeeded()
         runBuildPicker.selectedSegment = 0
         updateRunButton()
-        guard screenshotCaptureButton?.isEnabled == true,
-              screenshotDevicePicker?.devices.count == 2,
+        guard screenshotButton?.isEnabled == true,
               runDevicePicker.selectedDevice == devices[0],
               let secondFrame = runDevicePicker.buttonFrameForSelfTest(at: 1),
               let secondButton = runDevicePicker.radioButtonForSelfTest(at: 1),
@@ -2211,6 +2303,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
 
         setDevices([])
         guard runDevicePicker.selectedDevice == nil,
+              screenshotButton?.isEnabled == false,
               runButton?.isEnabled == false,
               runCommand == nil else { exit(1) }
 
