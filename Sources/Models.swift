@@ -951,43 +951,99 @@ enum DeviceDiscovery {
 
 // MARK: - 日志筛选
 
-struct LogQuery {
+struct LogQuery: Equatable {
     private static let tokens = try! NSRegularExpression(pattern: #"(?:[^\s"]+|"[^"]*")+"#)
-    static let levels = ["verbose": 1, "debug": 2, "info": 3, "warn": 4, "error": 5, "fatal": 6]
+    static let levels: [String: Int] = [
+        "v": 1, "verbose": 1,
+        "d": 2, "debug": 2,
+        "i": 3, "info": 3,
+        "w": 4, "warn": 4, "warning": 4,
+        "e": 5, "error": 5,
+        "f": 6, "fatal": 6, "a": 6, "assert": 6,
+    ]
     var package = ""
     var tag = ""
+    var tags: [String] = []
+    var excludedTags: [String] = []
     var level = 0
     var words: [String] = []
+    var excludedWords: [String] = []
     var error: String?
 
-    init(_ query: String, android: Bool, configuredPackage: String? = nil) {
+    var isEmpty: Bool {
+        package.isEmpty && tags.isEmpty && excludedTags.isEmpty && level == 0 && words.isEmpty && excludedWords.isEmpty
+    }
+
+    init(_ query: String, android: Bool, configuredPackage: String? = nil, forceMine: Bool = false, minLevel: Int = 0) {
         let source = query as NSString
+        var hasExplicitPackage = false
         for match in Self.tokens.matches(in: query, range: NSRange(location: 0, length: source.length)) {
-            let token = source.substring(with: match.range).replacingOccurrences(of: "\"", with: "")
+            let rawToken = source.substring(with: match.range)
+            let token = rawToken.replacingOccurrences(of: "\"", with: "")
+            guard !token.isEmpty else { continue }
+
+            // 排除语法：-tag:Noise、-tag:A,B、-message:foo、-关键词
+            if token.hasPrefix("-"), token.count > 1 {
+                let body = String(token.dropFirst())
+                let pair = body.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+                if pair.count == 2 {
+                    let value = String(pair[1])
+                    switch pair[0].lowercased() {
+                    case "tag":
+                        for part in value.split(separator: ",") {
+                            let t = part.trimmingCharacters(in: .whitespaces)
+                            if !t.isEmpty { excludedTags.append(t) }
+                        }
+                    case "message":
+                        if !value.isEmpty { excludedWords.append(value) }
+                    default:
+                        excludedWords.append(body)
+                    }
+                } else {
+                    excludedWords.append(body)
+                }
+                continue
+            }
+
             let pair = token.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
             guard pair.count == 2 else {
-                if !token.isEmpty { words.append(token) }
+                words.append(token)
                 continue
             }
             let value = String(pair[1])
             switch pair[0].lowercased() {
             case "package":
+                hasExplicitPackage = true
                 if value.lowercased() == "mine" {
                     package = configuredPackage ?? ToolboxConfig.package(android: android) ?? ""
-                    if package.isEmpty { error = "请先在 toolbox.local.plist 中填写应用包名。" }
+                    if package.isEmpty { error = L("请先在设置或 toolbox.local.plist 中配置应用包名。", "Configure your app package name in Settings or toolbox.local.plist first.") }
                 } else {
                     package = value
                 }
             case "tag":
                 tag = value
+                for part in value.split(separator: ",") {
+                    let t = part.trimmingCharacters(in: .whitespaces)
+                    if !t.isEmpty { tags.append(t) }
+                }
             case "level":
-                if let minimum = Self.levels[value.lowercased()] { level = minimum }
-                else { error = "级别可用 verbose、debug、info、warn、error 或 fatal。" }
+                if let minimum = Self.levels[value.lowercased()] { level = max(level, minimum) }
+                else { error = L("级别可用 v/verbose、d/debug、i/info、w/warn、e/error 或 f/fatal。", "Valid levels: v/verbose, d/debug, i/info, w/warn, e/error, f/fatal.") }
             case "message":
                 if !value.isEmpty { words.append(value) }
             default:
-                if !token.isEmpty { words.append(token) }
+                words.append(token)
             }
+        }
+
+        if forceMine && !hasExplicitPackage {
+            package = configuredPackage ?? ToolboxConfig.package(android: android) ?? ""
+            if package.isEmpty && error == nil {
+                error = L("请先在设置或 toolbox.local.plist 中配置应用包名。", "Configure your app package name in Settings or toolbox.local.plist first.")
+            }
+        }
+        if minLevel > level {
+            level = minLevel
         }
     }
 }
@@ -1002,10 +1058,18 @@ struct LogLine {
     var level = 0
     var tag = ""
     var message: String
+    var isMarker = false
     private var priority = ""
     private var timePrefix = ""
 
-    var color: NSColor { Self.colors[level] }
+    var color: NSColor { Self.colors[min(max(level, 0), Self.colors.count - 1)] }
+
+    /// 创建人工标记分隔线（始终穿过常规筛选，方便复现问题时快速锚定日志区间）。
+    static func marker(_ text: String) -> LogLine {
+        var line = LogLine(text, android: false)
+        line.isMarker = true
+        return line
+    }
 
     /// 零正则高速日志解析器（比 NSRegularExpression 快 20x~30x，并缓存 timePrefix 消除渲染期重复切分）。
     init(_ raw: String, android: Bool) {
@@ -1158,12 +1222,36 @@ struct LogLine {
             && (keyword.isEmpty || message.localizedCaseInsensitiveContains(keyword))
     }
 
-    /// 按完整筛选条件匹配。Android 用 UID 过滤包名，鸿蒙用进程名。
+    private static func tagMatches(_ candidate: String, filter: String) -> Bool {
+        if filter.hasPrefix("=") {
+            return candidate == String(filter.dropFirst())
+        }
+        return candidate.localizedCaseInsensitiveContains(filter)
+    }
+
+    /// 按完整筛选条件匹配。Android 用 UID 过滤包名，鸿蒙用进程名；支持多 Tag 模糊匹配、排除语法与人工标记穿透。
     func matches(_ query: LogQuery, android: Bool, uids: Set<Int>?) -> Bool {
         guard query.error == nil else { return false }
-        return matches(level: query.level, uids: android && !query.package.isEmpty ? (uids ?? []) : nil,
-                       tag: query.tag, keyword: "", processPackage: android ? "" : query.package)
-            && query.words.allSatisfy { message.localizedCaseInsensitiveContains($0) }
+        if isMarker { return true }
+        guard level >= query.level else { return false }
+        if android && !query.package.isEmpty {
+            guard let uid, uids?.contains(uid) == true else { return false }
+        } else if !android && !query.package.isEmpty {
+            guard processName == query.package || processName.hasPrefix(query.package + ":") else { return false }
+        }
+        if !query.tags.isEmpty {
+            guard query.tags.contains(where: { Self.tagMatches(tag, filter: $0) }) else { return false }
+        }
+        if !query.excludedTags.isEmpty {
+            guard !query.excludedTags.contains(where: { Self.tagMatches(tag, filter: $0) }) else { return false }
+        }
+        if !query.words.isEmpty {
+            guard query.words.allSatisfy({ message.localizedCaseInsensitiveContains($0) || tag.localizedCaseInsensitiveContains($0) }) else { return false }
+        }
+        if !query.excludedWords.isEmpty {
+            guard !query.excludedWords.contains(where: { message.localizedCaseInsensitiveContains($0) || tag.localizedCaseInsensitiveContains($0) }) else { return false }
+        }
+        return true
     }
 }
 
