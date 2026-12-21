@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 
 // MARK: - 无线设备数据模型
 
@@ -115,6 +116,11 @@ enum WirelessManager {
         }
     }
 
+    private static let ignoredInterfacePrefixes = [
+        "lo", "tun", "tap", "ppp", "rmnet", "ccmni", "dummy", "veth",
+        "p2p", "rndis", "bt-pan", "sit", "ip6tnl", "clat", "v4-", "utun", "awdl", "llw", "bridge", "ap",
+    ]
+
     /// 提取 `IP:Port` 中的主机部分，用于鸿蒙等动态端口场景快速换端口重连。
     static func extractHost(from endpoint: String) -> String? {
         let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -124,6 +130,18 @@ enum WirelessManager {
             return host.isEmpty ? nil : host
         }
         return trimmed
+    }
+
+    /// 从 `adb devices -l` 输出中解析指定目标的连接状态（device / unauthorized / offline）。
+    static func androidTargetState(for endpoint: String, in output: String) -> String? {
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty, !line.lowercased().hasPrefix("list of") else { continue }
+            let fields = line.split(whereSeparator: \.isWhitespace).map(String.init)
+            guard fields.count >= 2, fields[0] == endpoint else { continue }
+            return fields[1]
+        }
+        return nil
     }
 
     /// 从 `hdc list targets -v` 输出中解析指定目标的连接状态（Connected / Unauthorized / Offline）。
@@ -176,24 +194,139 @@ enum WirelessManager {
         }
     }
 
-    /// 从 `ip route` / `ip addr` / `ifconfig` 输出中提取局域网 IPv4。
-    static func parseIPv4(from output: String) -> String? {
-        let patterns = [
-            #"\bsrc\s+(\d{1,3}(?:\.\d{1,3}){3})\b"#,
-            #"\binet\s+addr:(\d{1,3}(?:\.\d{1,3}){3})\b"#,
-            #"\binet\s+(\d{1,3}(?:\.\d{1,3}){3})(?:/\d+)?\b"#,
-        ]
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
-            let range = NSRange(output.startIndex..., in: output)
-            for match in regex.matches(in: output, range: range) {
-                guard match.numberOfRanges > 1,
-                      let ipRange = Range(match.range(at: 1), in: output) else { continue }
-                let ip = String(output[ipRange])
-                if isUsableLANIPv4(ip) { return ip }
+    /// 从 `ip route` / `ip addr` / `ifconfig` / `getprop` 输出中提取候选局域网 IPv4（自动过滤 VPN/蜂窝/虚拟网卡并按置信度排序）。
+    static func parseIPv4Candidates(from output: String) -> [String] {
+        var scored: [(ip: String, score: Int, order: Int)] = []
+        var order = 0
+        var currentInterface: String?
+
+        let devRegex = try? NSRegularExpression(pattern: #"\bdev\s+([^\s]+)"#)
+        let srcRegex = try? NSRegularExpression(pattern: #"\bsrc\s+(\d{1,3}(?:\.\d{1,3}){3})\b"#)
+        let inetRegex = try? NSRegularExpression(pattern: #"\binet\s+(?:addr:)?(\d{1,3}(?:\.\d{1,3}){3})(?:/\d+)?\b"#)
+        let ipAddrHeaderRegex = try? NSRegularExpression(pattern: #"^\d+:\s+([^:@\s]+)"#)
+        let ifconfigHeaderRegex = try? NSRegularExpression(pattern: #"^([A-Za-z][A-Za-z0-9._-]*)(?::\s+flags=|\s+Link encap:)"#)
+        let plainIPRegex = try? NSRegularExpression(pattern: #"^\d{1,3}(?:\.\d{1,3}){3}$"#)
+
+        func addCandidate(_ ip: String, iface: String?, sourceBonus: Int) {
+            guard isUsableLANIPv4(ip) else { return }
+            if let iface, isIgnoredInterface(iface) { return }
+            var score = sourceBonus
+            if let iface, isPreferredWiFiInterface(iface) { score += 40 }
+            if isPrivateRFC1918(ip) { score += 30 }
+            if ip.hasPrefix("192.168.") { score += 10 }
+            scored.append((ip: ip, score: score, order: order))
+            order += 1
+        }
+
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+            let nsRange = NSRange(line.startIndex..., in: line)
+
+            if let match = ipAddrHeaderRegex?.firstMatch(in: line, range: nsRange),
+               let r = Range(match.range(at: 1), in: line) {
+                currentInterface = String(line[r])
+                continue
+            }
+            if let match = ifconfigHeaderRegex?.firstMatch(in: line, range: nsRange),
+               let r = Range(match.range(at: 1), in: line) {
+                currentInterface = String(line[r])
+                continue
+            }
+            if let srcMatch = srcRegex?.firstMatch(in: line, range: nsRange),
+               let ipRange = Range(srcMatch.range(at: 1), in: line) {
+                var iface: String?
+                if let devMatch = devRegex?.firstMatch(in: line, range: nsRange),
+                   let devRange = Range(devMatch.range(at: 1), in: line) {
+                    iface = String(line[devRange])
+                }
+                addCandidate(String(line[ipRange]), iface: iface, sourceBonus: 20)
+                continue
+            }
+            if let inetMatch = inetRegex?.firstMatch(in: line, range: nsRange),
+               let ipRange = Range(inetMatch.range(at: 1), in: line) {
+                addCandidate(String(line[ipRange]), iface: currentInterface, sourceBonus: 15)
+                continue
+            }
+            if plainIPRegex?.firstMatch(in: line, range: nsRange) != nil {
+                addCandidate(line, iface: nil, sourceBonus: 5)
             }
         }
-        return nil
+
+        var bestByIP: [String: (score: Int, order: Int)] = [:]
+        for item in scored {
+            if let existing = bestByIP[item.ip] {
+                if item.score > existing.score {
+                    bestByIP[item.ip] = (score: item.score, order: existing.order)
+                }
+            } else {
+                bestByIP[item.ip] = (score: item.score, order: item.order)
+            }
+        }
+
+        return bestByIP
+            .sorted { lhs, rhs in
+                if lhs.value.score != rhs.value.score { return lhs.value.score > rhs.value.score }
+                return lhs.value.order < rhs.value.order
+            }
+            .map(\.key)
+    }
+
+    /// 从 `ip route` / `ip addr` / `ifconfig` 输出中提取最佳局域网 IPv4。
+    static func parseIPv4(from output: String) -> String? {
+        parseIPv4Candidates(from: output).first
+    }
+
+    /// 结合 Mac 本机网段对手机候选 IPv4 排序，优先选择与 Mac 同 `/24` 网段的地址。
+    static func rankCandidateIPs(_ candidates: [String], macIPs: [String]) -> [String] {
+        var unique: [String] = []
+        var seen = Set<String>()
+        for ip in candidates where isUsableLANIPv4(ip) && seen.insert(ip).inserted {
+            unique.append(ip)
+        }
+        return unique.enumerated()
+            .sorted { lhs, rhs in
+                let ls = candidateScore(lhs.element, macIPs: macIPs)
+                let rs = candidateScore(rhs.element, macIPs: macIPs)
+                if ls != rs { return ls > rs }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+    }
+
+    private static func candidateScore(_ ip: String, macIPs: [String]) -> Int {
+        var score = 0
+        if macIPs.contains(where: { isSameSlash24Subnet($0, ip) }) { score += 100 }
+        if isPrivateRFC1918(ip) { score += 50 }
+        if ip.hasPrefix("192.168.") { score += 20 }
+        else if ip.hasPrefix("10.") || ip.hasPrefix("172.") { score += 10 }
+        return score
+    }
+
+    static func isSameSlash24Subnet(_ ipA: String, _ ipB: String) -> Bool {
+        let a = ipA.split(separator: ".")
+        let b = ipB.split(separator: ".")
+        guard a.count == 4, b.count == 4 else { return false }
+        return a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+    }
+
+    static func isPrivateRFC1918(_ ip: String) -> Bool {
+        let octets = ip.split(separator: ".").compactMap { Int($0) }
+        guard octets.count == 4 else { return false }
+        if octets[0] == 10 { return true }
+        if octets[0] == 172 && (16...31).contains(octets[1]) { return true }
+        if octets[0] == 192 && octets[1] == 168 { return true }
+        return false
+    }
+
+    private static func isIgnoredInterface(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return ignoredInterfacePrefixes.contains { lower.hasPrefix($0) }
+    }
+
+    private static func isPreferredWiFiInterface(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.hasPrefix("wlan") || lower.hasPrefix("wifi") || lower.hasPrefix("en") || lower.hasPrefix("eth")
     }
 
     private static func isUsableLANIPv4(_ ip: String) -> Bool {
@@ -202,6 +335,202 @@ enum WirelessManager {
         if octets[0] == 127 || octets[0] == 0 { return false }
         if octets[0] == 169 && octets[1] == 254 { return false }
         return true
+    }
+
+    /// 零子进程毫秒级读取 Mac 本机活动局域网 IPv4（优先 en0/en1 与 RFC1918）。
+    static func localMacLANIPv4s() -> [String] {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [] }
+        defer { freeifaddrs(ifaddr) }
+
+        var scored: [(ip: String, score: Int)] = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            defer { cursor = current.pointee.ifa_next }
+            let flags = Int32(current.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0,
+                  let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else {
+                continue
+            }
+            let name = String(cString: current.pointee.ifa_name)
+            guard !isIgnoredInterface(name) else { continue }
+            var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &buffer, socklen_t(buffer.count), nil, 0, NI_NUMERICHOST) == 0 else {
+                continue
+            }
+            let ip = String(cString: buffer)
+            guard isUsableLANIPv4(ip) else { continue }
+            var score = 0
+            if name == "en0" { score += 50 }
+            else if name.hasPrefix("en") { score += 30 }
+            if isPrivateRFC1918(ip) { score += 40 }
+            scored.append((ip: ip, score: score))
+        }
+
+        var seen = Set<String>()
+        return scored
+            .sorted { $0.score > $1.score }
+            .map(\.ip)
+            .filter { seen.insert($0).inserted }
+    }
+
+    /// `adb tcpip` / `hdc tmode port` 返回非 0 或超时时，判断是否仍值得用 TCP 探针检测端口是否已实际打开。
+    static func shouldProbeAfterModeSwitchFailure(_ output: String) -> Bool {
+        let lowered = output.lowercased()
+        let fatalHints = [
+            "no devices",
+            "device not found",
+            "unauthorized",
+            "more than one device",
+            "cannot find target",
+            "target not found",
+            "not supported",
+            "permission denied",
+        ]
+        return !fatalHints.contains { lowered.contains($0) }
+    }
+
+    /// 非阻塞 POSIX TCP 端口探针，毫秒级确认设备端 `adbd` / `hdcd` 是否已监听目标端口。
+    static func isTCPPortOpen(host: String, port: Int, timeoutMilliseconds: Int32 = 350) -> Bool {
+        guard (1...65535).contains(port) else { return false }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(UInt16(port).bigEndian)
+        guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else { return false }
+
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+
+        let existingFlags = fcntl(fd, F_GETFL, 0)
+        guard existingFlags >= 0, fcntl(fd, F_SETFL, existingFlags | O_NONBLOCK) == 0 else { return false }
+
+        let connectResult = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if connectResult == 0 { return true }
+        guard errno == EINPROGRESS else { return false }
+
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        let pollResult = Darwin.poll(&pfd, 1, timeoutMilliseconds)
+        guard pollResult > 0 else { return false }
+
+        var socketError: Int32 = 0
+        var errorLen = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &errorLen) == 0 else { return false }
+        return socketError == 0
+    }
+
+    /// 轮询等待候选 IP 中任意一个的 TCP 端口进入监听状态，返回最先就绪的 IP。
+    private static func waitForReadyHost(
+        candidates: [String],
+        port: Int,
+        timeout: TimeInterval = 6.0
+    ) -> String? {
+        let deadline = Date().addingTimeInterval(timeout)
+        var interval: TimeInterval = 0.2
+        repeat {
+            for host in candidates {
+                if isTCPPortOpen(host: host, port: port, timeoutMilliseconds: 300) {
+                    return host
+                }
+            }
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 { break }
+            Thread.sleep(forTimeInterval: min(interval, remaining))
+            interval = min(interval + 0.1, 0.5)
+        } while Date() < deadline
+        return nil
+    }
+
+    private static func collectAndroidIPs(serial: String, macIPs: [String]) -> [String] {
+        var collected: [String] = []
+        let primaryCommands: [[String]] = [
+            ["-s", serial, "shell", "ip", "-f", "inet", "addr", "show", "wlan0"],
+            ["-s", serial, "shell", "ip", "route"],
+        ]
+        for args in primaryCommands {
+            let out = Shell.run(Paths.adb, args, timeout: 3.5).output
+            collected.append(contentsOf: parseIPv4Candidates(from: out))
+        }
+        var ranked = rankCandidateIPs(collected, macIPs: macIPs)
+        // 如果主命令没拿到与 Mac 同网段的地址（例如 wlan1 或精简 ROM），继续补扫其他方式。
+        let hasSameSubnet = ranked.contains { ip in macIPs.contains { isSameSlash24Subnet($0, ip) } }
+        if ranked.isEmpty || !hasSameSubnet {
+            let fallbackCommands: [[String]] = [
+                ["-s", serial, "shell", "ip", "-4", "addr", "show"],
+                ["-s", serial, "shell", "ifconfig", "wlan0"],
+                ["-s", serial, "shell", "getprop", "dhcp.wlan0.ipaddress"],
+            ]
+            for args in fallbackCommands {
+                let out = Shell.run(Paths.adb, args, timeout: 3.5).output
+                collected.append(contentsOf: parseIPv4Candidates(from: out))
+            }
+            ranked = rankCandidateIPs(collected, macIPs: macIPs)
+        }
+        return ranked
+    }
+
+    private static func collectHarmonyIPs(serial: String, macIPs: [String]) -> [String] {
+        var collected: [String] = []
+        let primaryCommands: [[String]] = [
+            ["-t", serial, "shell", "ifconfig", "wlan0"],
+            ["-t", serial, "shell", "ip", "-f", "inet", "addr", "show", "wlan0"],
+            ["-t", serial, "shell", "ip", "route"],
+        ]
+        for args in primaryCommands {
+            let out = Shell.run(Paths.hdc, args, timeout: 3.5).output
+            collected.append(contentsOf: parseIPv4Candidates(from: out))
+        }
+        var ranked = rankCandidateIPs(collected, macIPs: macIPs)
+        let hasSameSubnet = ranked.contains { ip in macIPs.contains { isSameSlash24Subnet($0, ip) } }
+        if ranked.isEmpty || !hasSameSubnet {
+            let fallbackCommands: [[String]] = [
+                ["-t", serial, "shell", "ifconfig"],
+                ["-t", serial, "shell", "ip", "-4", "addr", "show"],
+            ]
+            for args in fallbackCommands {
+                let out = Shell.run(Paths.hdc, args, timeout: 3.5).output
+                collected.append(contentsOf: parseIPv4Candidates(from: out))
+            }
+            ranked = rankCandidateIPs(collected, macIPs: macIPs)
+        }
+        return ranked
+    }
+
+    private static func diagnoseSwitchFailure(
+        candidates: [String],
+        port: Int,
+        macIPs: [String],
+        lastError: String
+    ) -> String {
+        guard let first = candidates.first else {
+            return lastError
+        }
+        if !macIPs.isEmpty && !candidates.contains(where: { ip in macIPs.contains { isSameSlash24Subnet($0, ip) } }) {
+            let macText = macIPs.first ?? ""
+            return L(
+                "连接 \(first):\(port) 失败：手机 IP（\(first)）与 Mac（\(macText)）不在同一网段。请检查是否连了不同 Wi-Fi、开启了 VPN 或手机热点。",
+                "Failed to reach \(first):\(port): device IP (\(first)) and Mac (\(macText)) are on different subnets. Check Wi-Fi, VPN, or hotspot."
+            )
+        }
+        let lowered = lastError.lowercased()
+        if lowered.contains("connection refused") || lowered.contains("refused") {
+            return L(
+                "连接 \(first):\(port) 被拒绝：设备端无线调试端口尚未就绪或被系统关闭，请重新插拔数据线或开关开发者选项里的无线调试后重试。",
+                "Connection to \(first):\(port) refused: wireless debugging port is closed or not ready. Toggle Wireless Debugging or retry."
+            )
+        }
+        if lowered.contains("timed out") || lowered.contains("timeout") || lowered.contains("route to host") || lowered.contains("unreachable") {
+            return L(
+                "连接 \(first):\(port) 超时：可能路由器开启了 AP 隔离、设备处于锁屏休眠，或防火墙拦截了 \(port) 端口。",
+                "Connection to \(first):\(port) timed out: check router AP isolation, wake the screen, or allow port \(port) in firewall."
+            )
+        }
+        return lastError
     }
 
     static func scanMdns() -> (services: [DiscoveredWirelessService], error: String?) {
@@ -217,17 +546,52 @@ enum WirelessManager {
     }
 
     static func connect(platform: Device.Platform, endpoint: String, label: String? = nil) -> ActionResult {
+        connectAttempt(platform: platform, endpoint: endpoint, label: label, allowOfflineRepair: true)
+    }
+
+    private static func connectAttempt(
+        platform: Device.Platform,
+        endpoint: String,
+        label: String?,
+        allowOfflineRepair: Bool
+    ) -> ActionResult {
         switch platform {
         case .android:
             guard FileManager.default.isExecutableFile(atPath: Paths.adb.path) else {
                 return ActionResult(success: false, message: L("未找到 adb。", "adb not found."), endpoint: nil)
             }
-            let result = Shell.run(Paths.adb, ["connect", endpoint], timeout: 8.0)
+            let result = Shell.run(Paths.adb, ["connect", endpoint], timeout: 6.0)
             let text = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lowered = text.lowercased()
             let ok = result.status == 0
-                && (text.localizedCaseInsensitiveContains("connected to")
-                    || text.localizedCaseInsensitiveContains("already connected"))
+                && (lowered.contains("connected to") || lowered.contains("already connected"))
+                && !lowered.contains("cannot connect")
+                && !lowered.contains("failed to connect")
             if ok {
+                let devicesOut = Shell.run(Paths.adb, ["devices", "-l"], timeout: 3.0).output
+                if let state = androidTargetState(for: endpoint, in: devicesOut) {
+                    let s = state.lowercased()
+                    if s == "offline" && allowOfflineRepair {
+                        _ = Shell.run(Paths.adb, ["disconnect", endpoint], timeout: 3.0)
+                        Thread.sleep(forTimeInterval: 0.25)
+                        return connectAttempt(platform: .android, endpoint: endpoint, label: label, allowOfflineRepair: false)
+                    }
+                    if s == "unauthorized" {
+                        return ActionResult(
+                            success: true,
+                            message: L("已连上 \(endpoint)，请在手机上点击「允许 USB/无线调试」授权", "Connected \(endpoint) — tap Allow on your device"),
+                            endpoint: endpoint,
+                            needsAuthorization: true
+                        )
+                    }
+                    if s == "offline" {
+                        return ActionResult(
+                            success: false,
+                            message: L("设备 \(endpoint) 当前处于 offline 僵死状态，请开关手机无线调试后重试。", "Device \(endpoint) is offline. Toggle Wireless Debugging and retry."),
+                            endpoint: nil
+                        )
+                    }
+                }
                 WirelessDeviceStore.record(platform: .android, endpoint: endpoint, label: label)
                 return ActionResult(success: true, message: L("已无线连接 \(endpoint)", "Connected to \(endpoint)"), endpoint: endpoint)
             }
@@ -237,7 +601,7 @@ enum WirelessManager {
             guard FileManager.default.isExecutableFile(atPath: Paths.hdc.path) else {
                 return ActionResult(success: false, message: L("未找到 hdc（请确认已安装 DevEco Studio）。", "hdc not found (DevEco Studio required)."), endpoint: nil)
             }
-            let result = Shell.run(Paths.hdc, ["tconn", endpoint], timeout: 8.0)
+            let result = Shell.run(Paths.hdc, ["tconn", endpoint], timeout: 6.0)
             let text = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
             let lowered = text.lowercased()
             let ok = result.status == 0
@@ -245,17 +609,31 @@ enum WirelessManager {
                 && !lowered.contains("fail")
                 && (lowered.contains("connect ok") || lowered.contains("already connected") || text.isEmpty)
             if ok {
-                WirelessDeviceStore.record(platform: .harmony, endpoint: endpoint, label: label)
-                let targetsOut = Shell.run(Paths.hdc, ["list", "targets", "-v"], timeout: 4.0).output
-                if let state = harmonyTargetState(for: endpoint, in: targetsOut),
-                   state.caseInsensitiveCompare("Unauthorized") == .orderedSame {
-                    return ActionResult(
-                        success: true,
-                        message: L("已连上 \(endpoint)，请在鸿蒙手机上点击「允许/信任」授权调试", "Connected \(endpoint) — tap Allow/Trust on your HarmonyOS device"),
-                        endpoint: endpoint,
-                        needsAuthorization: true
-                    )
+                let targetsOut = Shell.run(Paths.hdc, ["list", "targets", "-v"], timeout: 3.0).output
+                if let state = harmonyTargetState(for: endpoint, in: targetsOut) {
+                    if state.caseInsensitiveCompare("Offline") == .orderedSame && allowOfflineRepair {
+                        _ = Shell.run(Paths.hdc, ["tconn", endpoint, "-remove"], timeout: 3.0)
+                        Thread.sleep(forTimeInterval: 0.25)
+                        return connectAttempt(platform: .harmony, endpoint: endpoint, label: label, allowOfflineRepair: false)
+                    }
+                    if state.caseInsensitiveCompare("Unauthorized") == .orderedSame {
+                        WirelessDeviceStore.record(platform: .harmony, endpoint: endpoint, label: label)
+                        return ActionResult(
+                            success: true,
+                            message: L("已连上 \(endpoint)，请在鸿蒙手机上点击「允许/信任」授权调试", "Connected \(endpoint) — tap Allow/Trust on your HarmonyOS device"),
+                            endpoint: endpoint,
+                            needsAuthorization: true
+                        )
+                    }
+                    if state.caseInsensitiveCompare("Offline") == .orderedSame {
+                        return ActionResult(
+                            success: false,
+                            message: L("鸿蒙设备 \(endpoint) 处于 Offline 状态，请重新开启无线调试后重试。", "HarmonyOS device \(endpoint) is Offline. Re-enable wireless debugging and retry."),
+                            endpoint: nil
+                        )
+                    }
                 }
+                WirelessDeviceStore.record(platform: .harmony, endpoint: endpoint, label: label)
                 return ActionResult(success: true, message: L("已无线连接 \(endpoint)", "Connected to \(endpoint)"), endpoint: endpoint)
             }
             return ActionResult(success: false, message: text.isEmpty ? L("连接 \(endpoint) 失败", "Failed to connect to \(endpoint)") : text, endpoint: nil)
@@ -301,56 +679,126 @@ enum WirelessManager {
         }
     }
 
-    /// 将当前 USB 连接的测试机切换为 Wi-Fi 无线调试（端口 5555）并自动连接。
-    static func switchUSBToWireless(_ device: Device, port: Int = 5555) -> ActionResult {
-        switch device.platform {
-        case .android:
-            guard FileManager.default.isExecutableFile(atPath: Paths.adb.path) else {
-                return ActionResult(success: false, message: L("未找到 adb。", "adb not found."), endpoint: nil)
-            }
-            let routeOut = Shell.run(Paths.adb, ["-s", device.serial, "shell", "ip", "route"], timeout: 4.0).output
-            let ip = parseIPv4(from: routeOut)
-                ?? parseIPv4(from: Shell.run(Paths.adb, ["-s", device.serial, "shell", "ip", "-f", "inet", "addr", "show", "wlan0"], timeout: 4.0).output)
-            guard let ip else {
-                return ActionResult(success: false, message: L("未获取到手机 Wi-Fi IP，请确认手机与 Mac 在同一局域网。", "Could not read Wi-Fi IP. Make sure phone and Mac share the same Wi-Fi."), endpoint: nil)
-            }
-            let tcpip = Shell.run(Paths.adb, ["-s", device.serial, "tcpip", "\(port)"], timeout: 6.0)
-            guard tcpip.status == 0 else {
-                let msg = tcpip.output.trimmingCharacters(in: .whitespacesAndNewlines)
-                return ActionResult(success: false, message: msg.isEmpty ? L("开启无线端口失败。", "Failed to enable TCP/IP mode.") : msg, endpoint: nil)
-            }
-            Thread.sleep(forTimeInterval: 1.0)
-            let endpoint = "\(ip):\(port)"
-            let connected = connect(platform: .android, endpoint: endpoint, label: device.label)
-            if connected.success {
-                return ActionResult(success: true, message: L("已切换为无线 \(endpoint)，现在可以拔掉数据线。", "Switched to Wi-Fi \(endpoint) — safe to unplug USB."), endpoint: endpoint)
-            }
-            return connected
-
-        case .harmony:
-            guard FileManager.default.isExecutableFile(atPath: Paths.hdc.path) else {
-                return ActionResult(success: false, message: L("未找到 hdc。", "hdc not found."), endpoint: nil)
-            }
-            let ifconfigOut = Shell.run(Paths.hdc, ["-t", device.serial, "shell", "ifconfig", "wlan0"], timeout: 4.0).output
-            let ip = parseIPv4(from: ifconfigOut)
-                ?? parseIPv4(from: Shell.run(Paths.hdc, ["-t", device.serial, "shell", "ip", "-f", "inet", "addr", "show", "wlan0"], timeout: 4.0).output)
-                ?? parseIPv4(from: Shell.run(Paths.hdc, ["-t", device.serial, "shell", "ip", "route"], timeout: 4.0).output)
-            guard let ip else {
-                return ActionResult(success: false, message: L("未获取到鸿蒙设备 Wi-Fi IP，请确认设备与 Mac 在同一局域网。", "Could not read Wi-Fi IP. Make sure device and Mac share the same Wi-Fi."), endpoint: nil)
-            }
-            let tmode = Shell.run(Paths.hdc, ["-t", device.serial, "tmode", "port", "\(port)"], timeout: 6.0)
-            guard tmode.status == 0, !tmode.output.lowercased().contains("fail") else {
-                let msg = tmode.output.trimmingCharacters(in: .whitespacesAndNewlines)
-                return ActionResult(success: false, message: msg.isEmpty ? L("开启鸿蒙无线端口失败。", "Failed to switch HarmonyOS device to TCP mode.") : msg, endpoint: nil)
-            }
-            Thread.sleep(forTimeInterval: 1.0)
-            let endpoint = "\(ip):\(port)"
-            let connected = connect(platform: .harmony, endpoint: endpoint, label: device.label)
-            if connected.success {
-                return ActionResult(success: true, message: L("已切换为无线 \(endpoint)，现在可以拔掉数据线。", "Switched to Wi-Fi \(endpoint) — safe to unplug USB."), endpoint: endpoint)
-            }
-            return connected
+    /// 将当前 USB 连接的测试机切换为 Wi-Fi 无线调试（端口 5555）并自动连接：
+    /// 多源 IP 候选 + 过滤虚拟网卡 + Mac 网段对齐 + TCP 端口探针 + 退避重试 + 瞬时断开自愈。
+    static func switchUSBToWireless(
+        _ device: Device,
+        port: Int = 5555,
+        onProgress: ((String) -> Void)? = nil
+    ) -> ActionResult {
+        let startedAt = Date()
+        let toolURL = device.platform == .android ? Paths.adb : Paths.hdc
+        guard FileManager.default.isExecutableFile(atPath: toolURL.path) else {
+            return ActionResult(
+                success: false,
+                message: device.platform == .android ? L("未找到 adb。", "adb not found.") : L("未找到 hdc。", "hdc not found."),
+                endpoint: nil
+            )
         }
+
+        onProgress?(L("正在获取 \(device.label) 的局域网 IP…", "Reading Wi-Fi IP for \(device.label)…"))
+        let macIPs = localMacLANIPv4s()
+        let candidates = device.platform == .android
+            ? collectAndroidIPs(serial: device.serial, macIPs: macIPs)
+            : collectHarmonyIPs(serial: device.serial, macIPs: macIPs)
+
+        guard !candidates.isEmpty else {
+            return ActionResult(
+                success: false,
+                message: device.platform == .android
+                    ? L("未获取到手机 Wi-Fi IP，请确认手机已连接 Wi-Fi（非蜂窝/飞行模式）且与 Mac 在同一局域网。", "Could not read Wi-Fi IP. Connect the phone to the same Wi-Fi as this Mac.")
+                    : L("未获取到鸿蒙设备 Wi-Fi IP，请确认设备已连接 Wi-Fi 且与 Mac 在同一局域网。", "Could not read Wi-Fi IP. Connect the device to the same Wi-Fi as this Mac."),
+                endpoint: nil
+            )
+        }
+
+        func formatSuccessMessage(_ endpoint: String) -> String {
+            let elapsed = String(format: "%.1fs", max(0.1, Date().timeIntervalSince(startedAt)))
+            return L("已切换为无线 \(endpoint)（\(elapsed)），现在可以拔掉数据线。", "Switched to Wi-Fi \(endpoint) (\(elapsed)) — safe to unplug USB.")
+        }
+
+        // 快速通道：若目标端口已经监听，直接连接，避免重启 adbd/hdcd 造成短暂断连。
+        for host in candidates where isTCPPortOpen(host: host, port: port, timeoutMilliseconds: 250) {
+            let endpoint = "\(host):\(port)"
+            onProgress?(L("检测到 \(endpoint) 已就绪，正在直连…", "Port open on \(endpoint), connecting…"))
+            let direct = connect(platform: device.platform, endpoint: endpoint, label: device.label)
+            if direct.success {
+                return ActionResult(
+                    success: true,
+                    message: direct.needsAuthorization ? direct.message : formatSuccessMessage(endpoint),
+                    endpoint: endpoint,
+                    needsAuthorization: direct.needsAuthorization
+                )
+            }
+        }
+
+        // 执行切模式命令；遇到超时或瞬时断开不立刻放弃，继续用 TCP 探针核实端口是否已开启。
+        onProgress?(L("正在开启无线调试端口 \(port)…", "Enabling TCP/IP port \(port)…"))
+        let modeResult: (status: Int32, output: String)
+        if device.platform == .android {
+            modeResult = Shell.run(Paths.adb, ["-s", device.serial, "tcpip", "\(port)"], timeout: 6.0)
+        } else {
+            modeResult = Shell.run(Paths.hdc, ["-t", device.serial, "tmode", "port", "\(port)"], timeout: 6.0)
+        }
+        let modeMsg = modeResult.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let modeFailed = modeResult.status != 0
+            || (device.platform == .harmony && modeMsg.lowercased().contains("fail"))
+        if modeFailed && !shouldProbeAfterModeSwitchFailure(modeMsg) {
+            return ActionResult(
+                success: false,
+                message: modeMsg.isEmpty
+                    ? (device.platform == .android ? L("开启无线端口失败。", "Failed to enable TCP/IP mode.") : L("开启鸿蒙无线端口失败。", "Failed to switch HarmonyOS device to TCP mode."))
+                    : modeMsg,
+                endpoint: nil
+            )
+        }
+
+        // 用高频非阻塞 TCP 探针等待端口就绪（通常 0.2s~1.5s），告别死等 sleep(1.0)。
+        let targetHint = candidates.first.map { "\($0):\(port)" } ?? ":\(port)"
+        onProgress?(L("正在等待 \(targetHint) 端口就绪…", "Waiting for \(targetHint)…"))
+        let readyHost = waitForReadyHost(candidates: candidates, port: port, timeout: 6.0)
+        let connectOrder: [String]
+        if let readyHost {
+            connectOrder = [readyHost] + candidates.filter { $0 != readyHost }
+        } else {
+            connectOrder = candidates
+        }
+
+        var lastFailure = L("连接 \(targetHint) 失败", "Failed to connect to \(targetHint)")
+        let backoffDelays: [TimeInterval] = [0.35, 0.7]
+
+        for host in connectOrder {
+            let endpoint = "\(host):\(port)"
+            let maxAttempts = (host == readyHost) ? 3 : 1
+            for attempt in 0..<maxAttempts {
+                if attempt > 0 {
+                    onProgress?(L("正在重试连接 \(endpoint)（\(attempt + 1)/\(maxAttempts)）…", "Retrying \(endpoint) (\(attempt + 1)/\(maxAttempts))…"))
+                } else {
+                    onProgress?(L("正在无线连接 \(endpoint)…", "Connecting \(endpoint)…"))
+                }
+                let result = connect(platform: device.platform, endpoint: endpoint, label: device.label)
+                if result.success {
+                    return ActionResult(
+                        success: true,
+                        message: result.needsAuthorization ? result.message : formatSuccessMessage(endpoint),
+                        endpoint: endpoint,
+                        needsAuthorization: result.needsAuthorization
+                    )
+                }
+                lastFailure = result.message
+                if attempt + 1 < maxAttempts, attempt < backoffDelays.count {
+                    Thread.sleep(forTimeInterval: backoffDelays[attempt])
+                }
+            }
+        }
+
+        let diagnosis = diagnoseSwitchFailure(
+            candidates: candidates,
+            port: port,
+            macIPs: macIPs,
+            lastError: lastFailure
+        )
+        return ActionResult(success: false, message: diagnosis, endpoint: nil)
     }
 }
 
@@ -799,14 +1247,26 @@ final class WirelessController: NSObject {
     private func performSwitchUSBToWireless(_ device: Device) {
         guard !isBusy else { return }
         setBusy(true, message: L("正在为 \(device.label) 开启无线调试…", "Enabling Wi-Fi debugging on \(device.label)…"))
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = WirelessManager.switchUSBToWireless(device)
-            DispatchQueue.main.async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = WirelessManager.switchUSBToWireless(device) { progress in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.isBusy else { return }
+                    self.statusPill.set(.running, progress)
+                }
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
                 self.setBusy(false, message: nil)
-                self.statusPill.set(result.success ? .success : .failure, result.message)
+                let pillState: StatusPill.State = !result.success ? .failure : (result.needsAuthorization ? .warning : .success)
+                self.statusPill.set(pillState, result.message)
                 if result.success {
                     self.reloadSavedList()
                     self.onDevicesMutated()
+                    if result.needsAuthorization {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                            self?.onDevicesMutated()
+                        }
+                    }
                 } else {
                     self.onAlert(L("切换无线模式失败", "Switch to Wi-Fi Failed"), result.message)
                 }
