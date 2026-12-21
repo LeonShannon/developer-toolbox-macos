@@ -14,6 +14,7 @@ for script in \
     "鸿蒙 Debug.command" \
     "手机截图.command" \
     "清理项目构建产物.command" \
+    "清理项目空间.command" \
     "清理 Gradle 缓存.command" \
     "upload_symbol.command" \
     "toolbox-config.sh"; do

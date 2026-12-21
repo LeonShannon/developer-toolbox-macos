@@ -451,7 +451,7 @@ enum CleanupEngine {
     private static func unignoredSamplesByRoot(project: URL, roots: [String], isCancelled: () -> Bool = { false }) throws -> [String: String] {
         if isCancelled() { return [:] }
         let gitURL = URL(fileURLWithPath: "/usr/bin/git")
-        let topResult = Shell.run(gitURL, ["-C", project.path, "rev-parse", "--show-toplevel"])
+        let topResult = Shell.run(gitURL, ["-C", project.path, "rev-parse", "--show-toplevel"], timeout: 10.0)
         guard topResult.status == 0 else {
             throw CleanupError.message("无法校验 Git 仓库：\(project.path)")
         }
@@ -466,7 +466,7 @@ enum CleanupEngine {
         let flagSets: [[String]] = [["--cached"], ["--others", "--exclude-standard"]]
         for flags in flagSets {
             if isCancelled() { return protected }
-            guard let data = Shell.capture(gitURL, ["-C", project.path, "ls-files", "-z"] + flags + ["--"] + roots) else {
+            guard let data = Shell.capture(gitURL, ["-C", project.path, "ls-files", "-z"] + flags + ["--"] + roots, timeout: 15.0) else {
                 throw CleanupError.message("git ls-files 执行失败：\(project.path)")
             }
             for chunk in data.split(separator: 0) where !chunk.isEmpty {
@@ -493,7 +493,7 @@ enum CleanupEngine {
             "harmony": ("hvigor", "Hvigor 构建进程"),
         ]
         guard let target = map[scope] else { return nil }
-        let result = Shell.run(URL(fileURLWithPath: "/usr/bin/pgrep"), ["-f", target.pattern])
+        let result = Shell.run(URL(fileURLWithPath: "/usr/bin/pgrep"), ["-f", target.pattern], timeout: 5.0)
         if result.status == 0 {
             return "检测到 \(target.label) 正在运行，建议先退出后再清理。"
         }
@@ -714,7 +714,23 @@ enum CleanupEngine {
             grandGroups += result.groups
         }
         ctx.emit("\n日常清理合计：\(grandGroups) 组，预计可释放约 \(formatSize(grandTotal))。\n")
+        ctx.emit("影响说明：以上均为可重建缓存（Codex/OpenCode 需退出后清理，下次启动会重新生成；项目缓存移走后仅首次构建变慢，不影响源码与安装包）。\n")
         ctx.emit("Gradle 全局构建缓存单独预览，仅在磁盘紧张时手动清理。\n")
+    }
+
+    private static func emitImpactNote(scope: String?, ctx: ProcessRunner.NativeTaskContext) {
+        switch scope {
+        case "codex":
+            ctx.emit("影响说明：[仅影响首次启动速度 · 可重建] 清理 Codex 浏览器/渲染缓存，不影响会话与配置；请先完全退出 Codex。\n")
+        case "opencode":
+            ctx.emit("影响说明：[仅影响首次启动速度 · 可重建] 清理 OpenCode 本地缓存，下次启动自动重建；请先退出 OpenCode。\n")
+        case "android":
+            ctx.emit("影响说明：[仅影响下次构建速度 · 可重建] 清理 .kotlin/errors 与 .gradle/configuration-cache，下次编译需重新配置任务，不影响源码与安装包。\n")
+        case "harmony":
+            ctx.emit("影响说明：[仅影响下次构建速度 · 可重建] 清理 .hvigor/cache 与 project_caches，下次编译会退化为冷构建（必要时需重新 Sync），不影响源码与产物。\n")
+        default:
+            ctx.emit("影响说明：[仅影响下次构建速度 · 可完全重建] 仅清理各模块 intermediates/generated/kotlin/kspCaches/tmp 等中间态（不含安装包、渠道包与 mapping），下次编译会退化为冷构建，IDE 可能短暂重新索引。\n")
+        }
     }
 
     // MARK: - 主流程：项目构建产物 / 缓存清理
@@ -812,6 +828,7 @@ enum CleanupEngine {
             }
 
             ctx.emit("共 \(plan.count) 组，文件大小约 \(formatSize(totalBytes))。\n")
+            emitImpactNote(scope: opts.cacheScope, ctx: ctx)
             if opts.preview {
                 return 0
             }
@@ -946,6 +963,7 @@ enum CleanupEngine {
         let bytes = diskUsageBytes(at: cacheURL.path, isCancelled: { ctx.isCancelled })
         if ctx.isCancelled { return 130 }
         ctx.emit("\(formatSize(bytes))\t\(cacheURL.path)\n")
+        ctx.emit("影响说明：[仅影响跨分支/首次构建速度 · 可重建] 清理 Gradle 全局任务输出缓存，不影响已下载的依赖库（jars/poms）与源码；移走后下次构建无法命中本地缓存，会明显变慢。\n")
 
         if preview {
             return 0
