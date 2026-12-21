@@ -275,6 +275,13 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         }
         edit.addItem(.separator())
         edit.addItem(withTitle: L("查找日志…", "Find in Logs…"), action: #selector(findInLogs), keyEquivalent: "f").target = self
+        edit.addItem(withTitle: L("聚焦日志筛选", "Focus Log Filter"), action: #selector(focusLogFilterFromMenu), keyEquivalent: "l").target = self
+        let markerItem = edit.addItem(withTitle: L("插入日志标记线", "Insert Log Marker"), action: #selector(insertLogMarkerFromMenu), keyEquivalent: "m")
+        markerItem.keyEquivalentModifierMask = [.command, .option]
+        markerItem.target = self
+        let pauseLogItem = edit.addItem(withTitle: L("暂停 / 继续日志画面", "Pause / Resume Log Display"), action: #selector(toggleLogPauseFromMenu), keyEquivalent: "p")
+        pauseLogItem.keyEquivalentModifierMask = [.command, .shift]
+        pauseLogItem.target = self
         edit.addItem(withTitle: L("清空输出 / 日志", "Clear Output / Logs"), action: #selector(clearCurrentOutputFromMenu), keyEquivalent: "k").target = self
         editItem.submenu = edit
         main.addItem(editItem)
@@ -337,7 +344,8 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         switch menuItem.action {
         case #selector(closeMainWindow), #selector(zoomMainWindow), #selector(resetWindowSize):
             return window?.isVisible == true
-        case #selector(findInLogs): return canFindInLogs
+        case #selector(findInLogs), #selector(focusLogFilterFromMenu), #selector(insertLogMarkerFromMenu): return canFindInLogs
+        case #selector(toggleLogPauseFromMenu): return canFindInLogs && (logController.isStreamingOrStarting || logController.isPausedForSelfTest)
         case #selector(refreshDevices): return !isRefreshingDevices
         case #selector(runFromMenu): return runButton?.isEnabled == true
         case #selector(quickScreenshotFromMenu): return canCaptureScreenshot
@@ -498,6 +506,21 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     @objc private func findInLogs() {
         guard canFindInLogs else { return }
         logController.showFindBar()
+    }
+
+    @objc private func focusLogFilterFromMenu() {
+        guard canFindInLogs else { return }
+        logController.focusFilterField()
+    }
+
+    @objc private func insertLogMarkerFromMenu() {
+        guard canFindInLogs else { return }
+        logController.insertMarker()
+    }
+
+    @objc private func toggleLogPauseFromMenu() {
+        guard canFindInLogs else { return }
+        logController.togglePause()
     }
 
     // MARK: - 主窗口与侧栏
@@ -2543,7 +2566,27 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         guard query.package == "org.example.android", query.tag == "ExampleTag",
               query.level == 4, query.words == ["Request Failed"], query.error == nil,
               LogQuery("level:unknown", android: true).error != nil,
-              LogQuery("level:warn", android: false).level == 4 else { exit(1) }
+              LogQuery("level:warn", android: false).level == 4,
+              LogQuery("level:e", android: true).level == 5 else { exit(1) }
+
+        // 排除语法、多 Tag 模糊匹配、精确匹配与标记线穿透自检
+        let advQuery = LogQuery("tag:http,net -tag:Noise -heartbeat level:d", android: true)
+        let httpOk = LogLine("11-24 10:00:00.123 10234 123 456 I HttpClient : ok", android: true)
+        let httpNoise = LogLine("11-24 10:00:00.124 10234 123 456 I HttpNoise : ping", android: true)
+        let httpHeartbeat = LogLine("11-24 10:00:00.125 10234 123 456 I NetWork : heartbeat tick", android: true)
+        let markerLine = LogLine.marker("──── 标记 #1 · 10:00:00 ────")
+        guard advQuery.tags == ["http", "net"],
+              advQuery.excludedTags == ["Noise"],
+              advQuery.excludedWords == ["heartbeat"],
+              httpOk.matches(advQuery, android: true, uids: nil),
+              !httpNoise.matches(advQuery, android: true, uids: nil),
+              !httpHeartbeat.matches(advQuery, android: true, uids: nil),
+              markerLine.matches(advQuery, android: true, uids: nil),
+              LogLine("11-24 10:00:00.126 10234 123 456 I ExactTag : hi", android: true).matches(LogQuery("tag:=ExactTag", android: true), android: true, uids: nil),
+              !LogLine("11-24 10:00:00.126 10234 123 456 I ExactTagSub : hi", android: true).matches(LogQuery("tag:=ExactTag", android: true), android: true, uids: nil) else {
+            print("设备日志高级筛选自检失败")
+            exit(1)
+        }
 
         let harmonyQuery = LogQuery("package:mine tag:Http_Request level:verbose", android: false, configuredPackage: "org.example.harmony")
         let harmonyLines = [
@@ -2605,6 +2648,20 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         UserDefaults.standard.set(savedFavorites, forKey: favoritesKey)
         logController.refreshFavorites()
         guard storedFavorite, appliedFavorite else { exit(1) }
+
+        // 右键快捷筛选（带空格 Tag 替换与精确去重排除）自检
+        logController.configureForSelfTest(query: #"package:mine tag:"Old Tag" "Request Failed""#)
+        logController.applyTagFilter("NewTag", exclude: false)
+        let replacedTagOK = logController.currentQueryForSelfTest == #"package:mine "Request Failed" tag:NewTag"#
+        logController.applyTagFilter("HttpClient", exclude: true)
+        logController.applyTagFilter("Http", exclude: true)
+        logController.applyTagFilter("Http", exclude: true)
+        let excludedTagOK = logController.currentQueryForSelfTest == #"package:mine "Request Failed" tag:NewTag -tag:HttpClient -tag:Http"#
+        logController.resetAllFilters()
+        guard replacedTagOK, excludedTagOK, logController.currentQueryForSelfTest.isEmpty else {
+            print("右键快捷筛选自检失败")
+            exit(1)
+        }
 
         runner.onSelfTestCheck = { [weak self] in
             self?.window?.contentView?.layoutSubtreeIfNeeded()
