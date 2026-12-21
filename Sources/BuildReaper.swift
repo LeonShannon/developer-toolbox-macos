@@ -154,10 +154,15 @@ final class BuildReaper {
         let gradlew = projectURL.appendingPathComponent("gradlew")
         guard FileManager.default.isExecutableFile(atPath: gradlew.path) else { return .nothingToDo }
 
+        // O(1) 轻量预检：若当前没有存活的 GradleDaemon 进程，直接跳过，避免无谓启动 JVM 运行 --status。
+        let anyDaemon = runProcess(URL(fileURLWithPath: "/usr/bin/pgrep"), ["-f", "org.gradle.launcher.daemon.bootstrap.GradleDaemon"],
+                                   cwd: projectURL, env: nil, timeout: 5)
+        guard anyDaemon.status == 0 else { return .nothingToDo }
+
         var env = ProcessInfo.processInfo.environment
         if env["JAVA_HOME"] == nil || env["JAVA_HOME"]?.isEmpty == true {
             let javaHome = runProcess(URL(fileURLWithPath: "/usr/libexec/java_home"), ["-v", "21"],
-                                      cwd: projectURL, env: env)
+                                      cwd: projectURL, env: env, timeout: 5)
             let trimmed = javaHome.output.trimmingCharacters(in: .whitespacesAndNewlines)
             if javaHome.status == 0, !trimmed.isEmpty {
                 env["JAVA_HOME"] = trimmed
@@ -166,7 +171,7 @@ final class BuildReaper {
         let javaBin = (env["JAVA_HOME"].map { "\($0)/bin:" } ?? "")
         env["PATH"] = "\(javaBin)/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
-        let status = runProcess(gradlew, ["--status"], cwd: projectURL, env: env)
+        let status = runProcess(gradlew, ["--status"], cwd: projectURL, env: env, timeout: 15)
         guard status.status == 0 else { return .nothingToDo }
         if Self.hasBusyGradleDaemon(status.output) {
             return .busy
@@ -175,7 +180,7 @@ final class BuildReaper {
             return .nothingToDo
         }
 
-        let stop = runProcess(gradlew, ["--stop"], cwd: projectURL, env: env)
+        let stop = runProcess(gradlew, ["--stop"], cwd: projectURL, env: env, timeout: 15)
         if stop.status == 0 {
             return .stopped(L("已自动回收空闲 Gradle 守护进程", "Stopped idle Gradle daemon"))
         }
@@ -193,12 +198,12 @@ final class BuildReaper {
 
         // 若 DevEco Studio 或外部终端正在执行鸿蒙编译，顺延回收避免误中断。
         let activeBuild = runProcess(URL(fileURLWithPath: "/usr/bin/pgrep"), ["-f", "hvigor.*assemble"],
-                                     cwd: projectURL, env: nil)
+                                     cwd: projectURL, env: nil, timeout: 5)
         if activeBuild.status == 0 {
             return .busy
         }
-        let anyHvigor = runProcess(URL(fileURLWithPath: "/usr/bin/pgrep"), ["-f", "hvigor"],
-                                   cwd: projectURL, env: nil)
+        let anyHvigor = runProcess(URL(fileURLWithPath: "/usr/bin/pgrep"), ["-f", "hvigor.*daemon|hvigorw"],
+                                   cwd: projectURL, env: nil, timeout: 5)
         if anyHvigor.status != 0 {
             return .nothingToDo
         }
@@ -208,14 +213,14 @@ final class BuildReaper {
         env["HVIGOR_USER_HOME"] = "\(projectPath)/.hvigor_user_home"
         env["PATH"] = "\(studio)/tools/node/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
-        let stop = runProcess(hvigorw, ["--stop-daemon"], cwd: projectURL, env: env)
+        let stop = runProcess(hvigorw, ["--stop-daemon"], cwd: projectURL, env: env, timeout: 15)
         if stop.status == 0 {
             return .stopped(L("已自动回收空闲 Hvigor 守护进程", "Stopped idle Hvigor daemon"))
         }
         return .nothingToDo
     }
 
-    private func runProcess(_ executable: URL, _ arguments: [String], cwd: URL, env: [String: String]?) -> (status: Int32, output: String) {
+    private func runProcess(_ executable: URL, _ arguments: [String], cwd: URL, env: [String: String]?, timeout: TimeInterval = 15) -> (status: Int32, output: String) {
         let process = Process()
         let pipe = Pipe()
         process.executableURL = executable
@@ -230,8 +235,25 @@ final class BuildReaper {
         } catch {
             return (-1, error.localizedDescription)
         }
+        let stateLock = NSLock()
+        var exited = false
+        let pid = process.processIdentifier
+        let timeoutWork = DispatchWorkItem {
+            stateLock.lock()
+            guard !exited else {
+                stateLock.unlock()
+                return
+            }
+            stateLock.unlock()
+            ToolboxProcesses.terminateTree(pid: pid, graceMilliseconds: 100)
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timeoutWork)
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
+        stateLock.lock()
+        exited = true
+        stateLock.unlock()
+        timeoutWork.cancel()
         ToolboxProcesses.finished(process)
         return (process.terminationStatus, String(decoding: data, as: UTF8.self))
     }
