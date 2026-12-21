@@ -140,7 +140,11 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
                 success: success,
                 exitCode: self.runner.lastRecordedExitCode,
                 artifactPath: self.runner.lastArtifactPath,
-                managedReaper: context.managedReaper
+                managedReaper: context.managedReaper,
+                buildSeconds: self.runner.lastBuildSeconds,
+                installSeconds: self.runner.lastInstallSeconds,
+                launchSeconds: self.runner.lastLaunchSeconds,
+                injectedABI: self.runner.lastInjectedABI
             )
             BuildHistoryStore.appendAsync(record)
             self.buildReaper.scheduleAfterBuild(
@@ -867,10 +871,14 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             let historyBtn = ActionButton(L("近 7 天耗时", "7-Day Metrics"), symbol: "clock.arrow.circlepath") { [weak self] in
                 self?.showBuildHistorySummary()
             }
+            let copyTuningBtn = ActionButton(L("复制调优报告", "Copy AI Report"), symbol: "doc.on.doc") { [weak self] in
+                self?.copyBuildHistoryForAI()
+            }
+            copyTuningBtn.toolTip = L("一键复制近 7 天构建耗时与阶段拆解报告（Markdown），可直接粘贴给 AI 调优", "Copy 7-day build metrics & phase breakdown Markdown report for AI tuning")
             let addBtn = ActionButton(L("添加项目…", "Add Project…"), symbol: "folder.badge.plus") { [weak self] in
                 self?.pickAndAddProject()
             }
-            header = UI.hstack([titleBlock, UI.spacer(), historyBtn, addBtn], spacing: 8)
+            header = UI.hstack([titleBlock, UI.spacer(), historyBtn, copyTuningBtn, addBtn], spacing: 8)
         } else if page == .wireless {
             header = UI.hstack([titleBlock, UI.spacer(), wirelessController.makeHeaderControls()], spacing: 12)
         } else if page == .health {
@@ -896,6 +904,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         case .cleanup:
             stack.addFullWidth(makeBuildHistoryCard())
             stack.addFullWidth(makeCleanupCard())
+            stack.addFullWidth(makeSpaceCleanupCard())
         case .cacheCleanup:
             stack.addFullWidth(makeAllCachePreviewCard())
             let sources = Card(spacing: 9)
@@ -982,7 +991,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         } else {
             folders = [
                 ("打开 Debug", "HarmonyDebugHap", true),
-                ("打开 Release", "HarmonyReleaseHap", true),
+                ("打开 Release", "HarmonyReleaseApp", true),
             ]
         }
         if let project = tool.project {
@@ -992,11 +1001,19 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             outputMenu.setAccessibilityLabel("\(tool.title) 打包产物")
             outputMenu.addItem(withTitle: L("打开产物目录", "Outputs"))
             for (title, key, isFile) in folders {
-                guard let path = ToolboxConfig.value(key) else { continue }
-                let url = root.appendingPathComponent(path)
+                let targetURL: URL
+                if let path = ToolboxConfig.value(key) {
+                    let url = root.appendingPathComponent(path)
+                    targetURL = isFile ? url.deletingLastPathComponent() : url
+                } else if key == "HarmonyReleaseApp" {
+                    let product = ToolboxConfig.value("HarmonyReleaseProduct") ?? "default"
+                    targetURL = root.appendingPathComponent("build/outputs/\(product)")
+                } else {
+                    continue
+                }
                 let item = NSMenuItem(title: title, action: #selector(openBuildFolder(_:)), keyEquivalent: "")
                 item.target = self
-                item.representedObject = isFile ? url.deletingLastPathComponent() : url
+                item.representedObject = targetURL
                 outputMenu.menu?.addItem(item)
             }
             if tool == .android, ToolboxConfig.value("AndroidChannelTask") != nil {
@@ -1023,6 +1040,18 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             ctx.emit(BuildHistoryStore.formatSummary())
             return 0
         }
+    }
+
+    private func copyBuildHistoryForAI() {
+        let report = BuildHistoryStore.formatAITuningReport()
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(report, forType: .string)
+        ToastCenter.shared.show(
+            L("已复制近 7 天调优报告", "7-day tuning report copied"),
+            detail: L("可直接粘贴给 AI 分析构建瓶颈", "Paste directly into AI chat for build tuning"),
+            style: .success
+        )
     }
 
     @objc private func openBuildFolder(_ item: NSMenuItem) {
@@ -1077,6 +1106,21 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         }
         card.addFullWidth(UI.hstack([UI.note("时间范围"), picker, UI.spacer(), actions]))
         card.addFullWidth(UI.note(L("开始清理后，在下方核对目录并向右滑动滑块确认。", "After clicking Clean, review listed paths below and slide to confirm.")))
+        return card
+    }
+
+    private func makeSpaceCleanupCard() -> Card {
+        let card = Card()
+        let heading = UI.cardHeader(
+            symbol: "sparkles",
+            title: L("项目空间深度清理", "Deep Workspace Cleanup"),
+            detail: L("清理遥测队列、spec 产物、回归批次（默认保留 mapping）、构建中间态与 hvigor 缓存，预览时逐类列出影响。", "Clean telemetry queues, spec outputs, regression batches (keeping mappings), build intermediates, and hvigor caches with per-category impact notes.")
+        )
+        let actions = cleanupActions(tool: .spaceCleanup, name: L("项目空间深度清理", "Deep Workspace Cleanup")) {
+            []
+        }
+        card.addFullWidth(UI.hstack([heading, UI.spacer(), actions], spacing: 10))
+        card.addFullWidth(UI.note(L("仅清理 Git 忽略项并移入废纸篓，清空前可用 --restore latest --apply 一键还原。", "Only Git-ignored items are moved to Trash and can be restored before emptying Trash.")))
         return card
     }
 
@@ -2013,10 +2057,19 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
                 activeBuildContext = nil
             }
         }
+        let packageExtension: String?
+        switch tool {
+        case .android:
+            packageExtension = "apk"
+        case .harmony:
+            packageExtension = (arguments.first == "--release" && arguments.dropFirst().first == "1") ? "app" : "hap"
+        default:
+            packageExtension = nil
+        }
         runner.run(url, arguments: arguments, name: name ?? tool.displayName(arguments: arguments),
                    workingDirectory: url.deletingLastPathComponent(),
                    needsConfirmation: arguments.contains("--confirm-stdin"),
-                   packageExtension: tool == .android ? "apk" : tool == .harmony ? "hap" : nil)
+                   packageExtension: packageExtension)
     }
 
     @objc private func refreshDevices() {
@@ -2030,13 +2083,8 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         refreshButton?.setRefreshing(true)
         updateRunButton()
 
-        let url = scriptURL(.screenshot)
         DispatchQueue.global(qos: .userInitiated).async {
-            let result: [Device]? = Shell.capture(url, ["--list-devices"]).map { data in
-                String(decoding: data, as: UTF8.self)
-                    .split(separator: "\n")
-                    .compactMap { Device(fields: $0.split(separator: "\t").map(String.init)) }
-            }
+            let result = DeviceDiscovery.discoverDevices()
             DispatchQueue.main.async {
                 self.isRefreshingDevices = false
                 self.refreshButton?.isEnabled = true
@@ -2204,6 +2252,8 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         selectPage(.settings)
         window?.contentView?.layoutSubtreeIfNeeded()
         if let slider = backgroundOpacitySlider, let contentView = window?.contentView {
+            slider.scrollToVisible(slider.bounds)
+            window?.contentView?.layoutSubtreeIfNeeded()
             let sliderCenter = slider.convert(NSPoint(x: slider.bounds.midX, y: slider.bounds.midY), to: contentView)
             guard contentView.hitTest(sliderCenter) === slider else {
                 print("磨砂底色不透明度滑块命中测试自检失败")
@@ -2434,6 +2484,35 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         }
         guard BuildHistoryStore.runUnitSelfTest() else {
             print("打包历史记录自检失败")
+            exit(1)
+        }
+
+        // 原生并发设备发现解析与超时保护校验
+        let adbSample = """
+        List of devices attached
+        192.168.1.105:5555     device product:kalama model:2304FPN6DC device:ishtar transport_id:4
+        OFFLINE01              unauthorized transport_id:5
+        """
+        let parsedAndroid = DeviceDiscovery.parseAndroidDevices(adbSample)
+        let hdcSample = """
+        192.168.1.108:5555	TCP	Connected	localhost
+        192.168.1.109:5555	TCP	Unauthorized	localhost
+        [Empty]
+        """
+        let parsedHarmony = DeviceDiscovery.parseHarmonyConnectedSerials(hdcSample)
+        let timeoutCheck = Shell.run(URL(fileURLWithPath: "/bin/sleep"), ["5"], timeout: 0.25)
+        let parsedPhases = ProcessRunner.parsePhaseMetrics(from: "[阶段耗时] 编译 12.4s · 安装 2.1s · 启动 0.4s")
+        let parsedABI = ProcessRunner.parseInjectedABI(from: "定向架构加速：仅打包目标真机 ABI (arm64-v8a)")
+        guard parsedAndroid.count == 1,
+              parsedAndroid[0].serial == "192.168.1.105:5555",
+              parsedAndroid[0].label == "2304FPN6DC",
+              parsedHarmony == ["192.168.1.108:5555"],
+              timeoutCheck.status == 124,
+              parsedPhases?.build == 12.4,
+              parsedPhases?.install == 2.1,
+              parsedPhases?.launch == 0.4,
+              parsedABI == "arm64-v8a" else {
+            print("原生设备发现、阶段耗时或超时保护自检失败")
             exit(1)
         }
 

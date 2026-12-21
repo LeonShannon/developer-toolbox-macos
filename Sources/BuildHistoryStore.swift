@@ -1,6 +1,6 @@
 import Foundation
 
-/// 持久化记录最近 7 天的 Android / 鸿蒙打包耗时与结果，便于持续追踪构建性能。
+/// 持久化记录最近 7 天的 Android / 鸿蒙打包耗时（含编译/安装/启动分阶段耗时与 ABI 信息），并支持一键生成 AI 调优报告。
 enum BuildHistoryStore {
     static let retentionDays = 7
     static let retentionSeconds: TimeInterval = TimeInterval(retentionDays * 24 * 60 * 60)
@@ -21,6 +21,53 @@ enum BuildHistoryStore {
         let exitCode: Int32
         let artifactPath: String?
         let managedReaper: Bool
+        // 分阶段耗时与提速元数据（向后兼容旧版 JSONL）
+        let buildSeconds: Double?
+        let installSeconds: Double?
+        let launchSeconds: Double?
+        let injectedABI: String?
+
+        init(
+            startedAt: String,
+            finishedAt: String,
+            timestamp: TimeInterval,
+            platform: String,
+            projectName: String,
+            projectPath: String,
+            branch: String?,
+            buildMode: String,
+            action: String,
+            taskName: String,
+            durationSeconds: Double,
+            success: Bool,
+            exitCode: Int32,
+            artifactPath: String?,
+            managedReaper: Bool,
+            buildSeconds: Double? = nil,
+            installSeconds: Double? = nil,
+            launchSeconds: Double? = nil,
+            injectedABI: String? = nil
+        ) {
+            self.startedAt = startedAt
+            self.finishedAt = finishedAt
+            self.timestamp = timestamp
+            self.platform = platform
+            self.projectName = projectName
+            self.projectPath = projectPath
+            self.branch = branch
+            self.buildMode = buildMode
+            self.action = action
+            self.taskName = taskName
+            self.durationSeconds = durationSeconds
+            self.success = success
+            self.exitCode = exitCode
+            self.artifactPath = artifactPath
+            self.managedReaper = managedReaper
+            self.buildSeconds = buildSeconds
+            self.installSeconds = installSeconds
+            self.launchSeconds = launchSeconds
+            self.injectedABI = injectedABI
+        }
     }
 
     private static let ioQueue = DispatchQueue(label: "com.developertoolbox.build-history", qos: .utility)
@@ -106,6 +153,35 @@ enum BuildHistoryStore {
         try Data(payload.utf8).write(to: fileURL, options: .atomic)
     }
 
+    private static func phaseSummary(for records: [Record]) -> String? {
+        let builds = records.compactMap(\.buildSeconds)
+        let installs = records.compactMap(\.installSeconds)
+        let launches = records.compactMap(\.launchSeconds)
+        var parts: [String] = []
+        if !builds.isEmpty {
+            let avg = builds.reduce(0, +) / Double(builds.count)
+            parts.append("编译均 \(formatDuration(avg))")
+        }
+        if !installs.isEmpty {
+            let avg = installs.reduce(0, +) / Double(installs.count)
+            parts.append("安装均 \(formatDuration(avg))")
+        }
+        if !launches.isEmpty {
+            let avg = launches.reduce(0, +) / Double(launches.count)
+            parts.append("启动均 \(formatDuration(avg))")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private static func formatRecordPhases(_ rec: Record) -> String {
+        var parts: [String] = []
+        if let b = rec.buildSeconds { parts.append("编译 \(formatDuration(b))") }
+        if let i = rec.installSeconds { parts.append("安装 \(formatDuration(i))") }
+        if let l = rec.launchSeconds { parts.append("启动 \(formatDuration(l))") }
+        if let abi = rec.injectedABI, !abi.isEmpty { parts.append("ABI:\(abi)") }
+        return parts.isEmpty ? "" : "（\(parts.joined(separator: " / "))）"
+    }
+
     /// 生成适合在工具箱输出面板展示的近 7 天构建耗时汇总报告。
     static func formatSummary(from fileURL: URL = defaultFileURL, now: Date = Date()) -> String {
         let records = load(from: fileURL, now: now)
@@ -119,8 +195,7 @@ enum BuildHistoryStore {
 
         lines.append("【分类统计（仅统计成功构建）】")
         let grouped = Dictionary(grouping: records) { "\($0.platform)|\($0.buildMode)|\($0.action)" }
-        let sortedKeys = grouped.keys.sorted()
-        for key in sortedKeys {
+        for key in grouped.keys.sorted() {
             guard let group = grouped[key], let first = group.first else { continue }
             let platformLabel = first.platform == "android" ? "Android" : "鸿蒙"
             let modeLabel: String = {
@@ -146,9 +221,10 @@ enum BuildHistoryStore {
                 let minVal = durations.first ?? 0
                 let maxVal = durations.last ?? 0
                 let p50 = durations[durations.count / 2]
+                let phaseText = phaseSummary(for: succeeded).map { " | \($0)" } ?? ""
                 lines.append(
                     "  • \(platformLabel) \(modeLabel)（\(actionLabel)）：\(succeeded.count)/\(group.count) 成功 | " +
-                    "平均 \(formatDuration(avg)) · 中位 \(formatDuration(p50)) · 最快 \(formatDuration(minVal)) · 最慢 \(formatDuration(maxVal))"
+                    "平均 \(formatDuration(avg)) · 中位 \(formatDuration(p50)) · 最快 \(formatDuration(minVal)) · 最慢 \(formatDuration(maxVal))\(phaseText)"
                 )
             }
         }
@@ -164,9 +240,102 @@ enum BuildHistoryStore {
             let statusLabel = rec.success ? "成功" : "失败(\(rec.exitCode))"
             let branchText = rec.branch.map { " [\($0)]" } ?? ""
             let actionLabel = rec.action == "install" ? "装机" : (rec.action == "rebuild-channel" ? "渠道" : "打包")
-            lines.append("  \(timeText)  \(platformLabel) \(rec.projectName)\(branchText)  \(rec.buildMode)/\(actionLabel)  \(formatDuration(rec.durationSeconds))  \(statusLabel)")
+            let phases = formatRecordPhases(rec)
+            lines.append("  \(timeText)  \(platformLabel) \(rec.projectName)\(branchText)  \(rec.buildMode)/\(actionLabel)  \(formatDuration(rec.durationSeconds))  \(statusLabel)\(phases)")
         }
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// 生成可直接粘贴给 AI 进行构建性能诊断与调优的 Markdown 报告（不含任何密钥或敏感信息）。
+    static func formatAITuningReport(from fileURL: URL = defaultFileURL, now: Date = Date()) -> String {
+        let records = load(from: fileURL, now: now)
+        let info = ProcessInfo.processInfo
+        let ramGB = Int((Double(info.physicalMemory) / 1_073_741_824.0).rounded())
+        let osVer = info.operatingSystemVersion
+        let osString = "macOS \(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)"
+
+        var out: [String] = []
+        out.append("## 近 \(retentionDays) 天构建耗时调优报告")
+        out.append("")
+        out.append("- 环境：\(osString) · \(info.processorCount) 核 CPU · \(ramGB) GB 内存")
+        out.append("- 记录文件：`\(fileURL.path)`（共 \(records.count) 条）")
+        out.append("- 托管回收器：\(BuildReaper.isEnabled ? "开启（Debug 空闲 \(BuildReaper.debugIdleMinutes)m / Release 3m）" : "关闭")")
+
+        guard !records.isEmpty else {
+            out.append("")
+            out.append("暂无最近 \(retentionDays) 天的打包记录。请先通过工具箱完成几次 Android 或鸿蒙打包后再导出。")
+            return out.joined(separator: "\n") + "\n"
+        }
+
+        out.append("")
+        out.append("### 1. 分类耗时统计（成功构建）")
+        out.append("| 平台 / 模式 / 动作 | 成功/总计 | 平均 | 中位 | 最快 | 最慢 | 阶段拆解 |")
+        out.append("| --- | --- | --- | --- | --- | --- | --- |")
+
+        var hints: [String] = []
+        let grouped = Dictionary(grouping: records) { "\($0.platform)|\($0.buildMode)|\($0.action)" }
+        for key in grouped.keys.sorted() {
+            guard let group = grouped[key], let first = group.first else { continue }
+            let platformLabel = first.platform == "android" ? "Android" : "鸿蒙"
+            let label = "\(platformLabel) \(first.buildMode)/\(first.action)"
+            let succeeded = group.filter(\.success)
+            let durations = succeeded.map(\.durationSeconds).sorted()
+            if durations.isEmpty {
+                out.append("| \(label) | 0/\(group.count) | - | - | - | - | - |")
+                continue
+            }
+            let avg = durations.reduce(0, +) / Double(durations.count)
+            let p50 = durations[durations.count / 2]
+            let minVal = durations.first ?? 0
+            let maxVal = durations.last ?? 0
+            let phaseText = phaseSummary(for: succeeded) ?? "-"
+            out.append("| \(label) | \(succeeded.count)/\(group.count) | \(formatDuration(avg)) | \(formatDuration(p50)) | \(formatDuration(minVal)) | \(formatDuration(maxVal)) | \(phaseText) |")
+
+            if durations.count >= 2, maxVal > max(p50 * 2.0, p50 + 20) {
+                hints.append("\(label)：最慢(\(formatDuration(maxVal)))显著高于中位(\(formatDuration(p50)))，疑似存在冷启动 Daemon / 配置缓存未命中 / 切分支全量重编。")
+            }
+            let installs = succeeded.compactMap(\.installSeconds)
+            if !installs.isEmpty {
+                let avgInstall = installs.reduce(0, +) / Double(installs.count)
+                if avg > 0 && avgInstall / avg >= 0.30 {
+                    hints.append("\(label)：安装阶段平均占总耗时 \(Int((avgInstall / avg * 100).rounded()))%（\(formatDuration(avgInstall))），可重点排查包体积、USB/Wi-Fi 带宽或定向 ABI 注入。")
+                }
+            }
+        }
+
+        let failedCount = records.filter { !$0.success }.count
+        if failedCount > 0 {
+            hints.append("近 \(retentionDays) 天共有 \(failedCount) 次构建失败，建议结合失败记录排查频繁中断原因。")
+        }
+
+        if !hints.isEmpty {
+            out.append("")
+            out.append("### 2. 自动瓶颈初判")
+            for hint in hints {
+                out.append("- \(hint)")
+            }
+        }
+
+        out.append("")
+        out.append("### 3. 最近记录明细（最多 25 条）")
+        out.append("| 时间 | 平台 | 项目 | 分支 | 模式/动作 | 总耗时 | 编译 | 安装 | 启动 | ABI | 状态 |")
+        out.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+        let displayFormatter = DateFormatter()
+        displayFormatter.dateFormat = "MM-dd HH:mm"
+        displayFormatter.timeZone = .current
+        for rec in records.suffix(25).reversed() {
+            let t = displayFormatter.string(from: Date(timeIntervalSince1970: rec.timestamp))
+            let plat = rec.platform == "android" ? "Android" : "鸿蒙"
+            let branch = rec.branch ?? "-"
+            let b = rec.buildSeconds.map(formatDuration) ?? "-"
+            let i = rec.installSeconds.map(formatDuration) ?? "-"
+            let l = rec.launchSeconds.map(formatDuration) ?? "-"
+            let abi = rec.injectedABI ?? "-"
+            let st = rec.success ? "成功" : "失败(\(rec.exitCode))"
+            out.append("| \(t) | \(plat) | \(rec.projectName) | \(branch) | \(rec.buildMode)/\(rec.action) | \(formatDuration(rec.durationSeconds)) | \(b) | \(i) | \(l) | \(abi) | \(st) |")
+        }
+
+        return out.joined(separator: "\n") + "\n"
     }
 
     static func runUnitSelfTest() -> Bool {
@@ -205,13 +374,17 @@ enum BuildHistoryStore {
             projectPath: "/tmp/Jump",
             branch: "3.30.49",
             buildMode: "debug",
-            action: "package",
+            action: "install",
             taskName: "Android Debug",
             durationSeconds: 20.5,
             success: true,
             exitCode: 0,
             artifactPath: "/tmp/Jump/app.apk",
-            managedReaper: true
+            managedReaper: true,
+            buildSeconds: 14.2,
+            installSeconds: 5.8,
+            launchSeconds: 0.5,
+            injectedABI: "arm64-v8a"
         )
         let recentHarmony = Record(
             startedAt: iso8601String(from: Date(timeIntervalSince1970: now.timeIntervalSince1970 - 7.3)),
@@ -228,7 +401,10 @@ enum BuildHistoryStore {
             success: true,
             exitCode: 0,
             artifactPath: "/tmp/Jump_HM/default.hap",
-            managedReaper: true
+            managedReaper: true,
+            buildSeconds: 5.1,
+            installSeconds: 1.8,
+            launchSeconds: 0.4
         )
 
         do {
@@ -241,15 +417,22 @@ enum BuildHistoryStore {
             let kept = try append(recentHarmony, to: fileURL, now: now)
             guard kept.count == 2,
                   kept[0].platform == "android",
+                  kept[0].buildSeconds == 14.2,
+                  kept[0].injectedABI == "arm64-v8a",
                   kept[1].platform == "harmony" else {
                 return false
             }
             let summary = formatSummary(from: fileURL, now: now)
+            let aiReport = formatAITuningReport(from: fileURL, now: now)
             guard summary.contains("Android Debug"),
                   summary.contains("鸿蒙 Debug"),
                   summary.contains("20.5s"),
                   summary.contains("7.3s"),
-                  !summary.contains("15.0s") else {
+                  summary.contains("编译 14.2s"),
+                  !summary.contains("15.0s"),
+                  aiReport.contains("## 近 7 天构建耗时调优报告"),
+                  aiReport.contains("arm64-v8a"),
+                  aiReport.contains("14.2s") else {
                 return false
             }
             return true
