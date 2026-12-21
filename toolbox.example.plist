@@ -36,6 +36,8 @@
 	<string></string>
 	<key>HarmonyReleaseHap</key>
 	<string></string>
+	<key>HarmonyReleaseApp</key>
+	<string></string>
 	<key>ExtraProject</key>
 	<string></string>
 	<key>AndroidCleanupDirectories</key>
