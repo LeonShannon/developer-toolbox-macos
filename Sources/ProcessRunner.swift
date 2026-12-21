@@ -107,6 +107,11 @@ final class ProcessRunner {
     private var lastCommandLine = ""
     private var lastWorkingDirectory = ""
     private var lastExitCode: Int32?
+    private var runStartedAt: Date?
+    private(set) var lastDurationSeconds: Double = 0
+    private(set) var lastDetectedBranch: String?
+    var lastRecordedExitCode: Int32 { lastExitCode ?? -1 }
+    var lastArtifactPath: String? { packageURL?.path }
     private var didFail = false
     private static let regularAttributes: [NSAttributedString.Key: Any] = [
         .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular),
@@ -236,6 +241,9 @@ final class ProcessRunner {
         process.standardInput = input ?? FileHandle.nullDevice
 
         resetErrorState()
+        runStartedAt = Date()
+        lastDurationSeconds = 0
+        lastDetectedBranch = nil
         hasRealOutput = true
         copyOutputButton.isEnabled = true
         clearButton.isEnabled = true
@@ -310,11 +318,16 @@ final class ProcessRunner {
                 self.finishConfirmation(nil)
                 let success = process.terminationReason == .exit && process.terminationStatus == 0
                 self.lastExitCode = process.terminationStatus
+                let elapsed = self.runStartedAt.map { max(0, Date().timeIntervalSince($0)) } ?? 0
+                self.lastDurationSeconds = elapsed
                 self.didFail = !success
                 if !success {
                     self.highlightStderrRanges()
                 }
-                let summary = success ? "\n执行结束。\n" : "\n执行失败，退出码 \(process.terminationStatus)。\n"
+                let durationText = BuildHistoryStore.formatDuration(elapsed)
+                let summary = success
+                    ? "\n执行结束（耗时 \(durationText)）。\n"
+                    : "\n执行失败，退出码 \(process.terminationStatus)（耗时 \(durationText)）。\n"
                 self.appendOutput(summary, color: success ? .systemGreen : .systemRed, isError: !success)
                 self.revealButton.isHidden = !(success && self.packageURL.map(self.isPackageFile) == true)
                 self.updateErrorIndicators()
@@ -434,10 +447,16 @@ final class ProcessRunner {
             let suffix = index < lines.count - 1 ? "\n" : ""
             if line.isEmpty && suffix.isEmpty { continue }
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !isErrorStream, let packageExtension, line.hasPrefix("打包完成：/") {
-                let path = String(line.dropFirst("打包完成：".count))
-                let url = URL(fileURLWithPath: path)
-                if url.pathExtension.lowercased() == packageExtension { packageURL = url }
+            if !isErrorStream {
+                if self.lastDetectedBranch == nil, let branchRange = line.range(of: "当前分支 ") {
+                    let candidate = line[branchRange.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !candidate.isEmpty { self.lastDetectedBranch = candidate }
+                }
+                if let packageExtension, line.hasPrefix("打包完成：/") {
+                    let path = String(line.dropFirst("打包完成：".count))
+                    let url = URL(fileURLWithPath: path)
+                    if url.pathExtension.lowercased() == packageExtension { packageURL = url }
+                }
             }
             let isMatchedError = !trimmed.isEmpty && Self.isLikelyErrorLine(trimmed)
             if isMatchedError {

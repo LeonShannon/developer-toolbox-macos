@@ -52,7 +52,17 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         },
         onIdleTrim: { [weak self] in self?.runner.trimOutputIfIdle() }
     )
-    private var activeBuildContext: (platform: ProjectProfile.Platform, projectPath: String, isRelease: Bool)?
+    private struct ActiveBuildContext {
+        let platform: ProjectProfile.Platform
+        let projectPath: String
+        let isRelease: Bool
+        let buildMode: String
+        let action: String
+        let taskName: String
+        let startedAt: Date
+        let managedReaper: Bool
+    }
+    private var activeBuildContext: ActiveBuildContext?
     private var reapMinutesPicker: MagneticSegmentedControl?
 
     // 设置控件
@@ -108,10 +118,31 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         }
         healthController.start()
 
-        runner.onProcessFinished = { [weak self] _ in
+        runner.onProcessFinished = { [weak self] success in
             self?.healthController.notifyBuildFinished()
             guard let self, let context = self.activeBuildContext else { return }
             self.activeBuildContext = nil
+            let finishedAt = Date()
+            let duration = (self.runner.lastDurationSeconds * 100).rounded() / 100
+            let projectName = URL(fileURLWithPath: (context.projectPath as NSString).expandingTildeInPath).lastPathComponent
+            let record = BuildHistoryStore.Record(
+                startedAt: BuildHistoryStore.iso8601String(from: context.startedAt),
+                finishedAt: BuildHistoryStore.iso8601String(from: finishedAt),
+                timestamp: finishedAt.timeIntervalSince1970,
+                platform: context.platform.rawValue,
+                projectName: projectName,
+                projectPath: context.projectPath,
+                branch: self.runner.lastDetectedBranch,
+                buildMode: context.buildMode,
+                action: context.action,
+                taskName: context.taskName,
+                durationSeconds: duration,
+                success: success,
+                exitCode: self.runner.lastRecordedExitCode,
+                artifactPath: self.runner.lastArtifactPath,
+                managedReaper: context.managedReaper
+            )
+            BuildHistoryStore.appendAsync(record)
             self.buildReaper.scheduleAfterBuild(
                 platform: context.platform,
                 projectPath: context.projectPath,
@@ -833,7 +864,13 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         ], spacing: 4)
         let header: NSView
         if page == .build {
-            header = UI.hstack([titleBlock, UI.spacer(), ActionButton(L("添加项目…", "Add Project…"), symbol: "folder.badge.plus") { [weak self] in self?.pickAndAddProject() }], spacing: 12)
+            let historyBtn = ActionButton(L("近 7 天耗时", "7-Day Metrics"), symbol: "clock.arrow.circlepath") { [weak self] in
+                self?.showBuildHistorySummary()
+            }
+            let addBtn = ActionButton(L("添加项目…", "Add Project…"), symbol: "folder.badge.plus") { [weak self] in
+                self?.pickAndAddProject()
+            }
+            header = UI.hstack([titleBlock, UI.spacer(), historyBtn, addBtn], spacing: 8)
         } else if page == .wireless {
             header = UI.hstack([titleBlock, UI.spacer(), wirelessController.makeHeaderControls()], spacing: 12)
         } else if page == .health {
@@ -975,6 +1012,18 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     }
 
     @objc private func rebuildChannel() { run(.android, ["--rebuild-channel"]) }
+
+    private func showBuildHistorySummary() {
+        if !runner.isRunning { activeBuildContext = nil }
+        runner.runNativeTask(
+            name: L("近 7 天打包耗时", "7-Day Build Metrics"),
+            commandLine: "build-history --days 7",
+            needsConfirmation: false
+        ) { ctx in
+            ctx.emit(BuildHistoryStore.formatSummary())
+            return 0
+        }
+    }
 
     @objc private func openBuildFolder(_ item: NSMenuItem) {
         guard let folder = item.representedObject as? URL else { return }
@@ -1943,10 +1992,23 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         if !runner.isRunning {
             if tool == .android || tool == .harmony, let projectPath = tool.project {
                 let platform: ProjectProfile.Platform = tool == .android ? .android : .harmony
-                let isRelease = arguments.contains("--release") || arguments.contains("--rebuild-channel")
-                activeBuildContext = (platform, projectPath, isRelease)
+                let isChannel = arguments.contains("--rebuild-channel")
+                let isRelease = arguments.contains("--release") || isChannel
+                let buildMode = isChannel ? "channel" : (arguments.contains("--release") ? "release" : "debug")
+                let nonFlagArgs = arguments.filter { !$0.hasPrefix("--") }
+                let action = isChannel ? "rebuild-channel" : (nonFlagArgs.first == "2" ? "install" : "package")
+                activeBuildContext = ActiveBuildContext(
+                    platform: platform,
+                    projectPath: projectPath,
+                    isRelease: isRelease,
+                    buildMode: buildMode,
+                    action: action,
+                    taskName: displayName,
+                    startedAt: Date(),
+                    managedReaper: BuildReaper.isEnabled
+                )
                 buildReaper.cancel(platform: platform)
-                healthController.notifyBuildStarted(name: name ?? tool.displayName(arguments: arguments))
+                healthController.notifyBuildStarted(name: displayName)
             } else {
                 activeBuildContext = nil
             }
@@ -2368,6 +2430,10 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         }
         guard CleanupEngine.runUnitSelfTest() else {
             print("原生清理引擎自检失败")
+            exit(1)
+        }
+        guard BuildHistoryStore.runUnitSelfTest() else {
+            print("打包历史记录自检失败")
             exit(1)
         }
 
