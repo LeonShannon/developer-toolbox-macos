@@ -1,6 +1,6 @@
 import AppKit
 
-/// 底部执行输出面板与子进程调度器：支持流式输出、停止任务、清空输出与清理确认。
+/// 底部执行输出面板与子进程调度器：支持高频批处理流式输出、完整进程树终止、实时计时、清空输出与清理确认。
 final class ProcessRunner {
     let container = UI.vstack([], spacing: 0)
     private let card = Card(spacing: 10, insets: NSEdgeInsets(top: 12, left: 16, bottom: 12, right: 16))
@@ -29,6 +29,46 @@ final class ProcessRunner {
     ) { [weak self] in
         self?.finishConfirmation("CLEAN")
     }
+
+    /// 后台读线程与主线程渲染之间的无阻塞缓冲队列，消除 DispatchQueue.main.sync 反压与死锁风险。
+    private final class OutputBuffer {
+        struct Entry {
+            let text: String
+            let isErrorStream: Bool
+            let needsConfirmation: Bool
+        }
+
+        private let lock = NSLock()
+        private var entries: [Entry] = []
+        private var flushScheduled = false
+
+        /// 追加输出块；返回 true 表示需要调度一次新的主线程批量刷新。
+        func append(_ entry: Entry) -> Bool {
+            lock.lock()
+            entries.append(entry)
+            let shouldSchedule = !flushScheduled
+            if shouldSchedule { flushScheduled = true }
+            lock.unlock()
+            return shouldSchedule
+        }
+
+        func drain() -> [Entry] {
+            lock.lock()
+            let batch = entries
+            entries.removeAll(keepingCapacity: true)
+            flushScheduled = false
+            lock.unlock()
+            return batch
+        }
+
+        func reset() {
+            lock.lock()
+            entries.removeAll(keepingCapacity: false)
+            flushScheduled = false
+            lock.unlock()
+        }
+    }
+
     final class NativeTaskContext {
         private let lock = NSLock()
         private var _cancelled = false
@@ -92,9 +132,13 @@ final class ProcessRunner {
         }
     }
 
+    private let outputBuffer = OutputBuffer()
+    private var runGeneration = 0
     private var activeProcess: Process?
     private var activeNativeTask: NativeTaskContext?
     private var confirmationInput: FileHandle?
+    private var elapsedTimer: Timer?
+    private var isStopping = false
     private var matchedErrorLines: [String] = []
     private var stderrLines: [String] = []
     private var stderrTextRanges: [NSRange] = []
@@ -110,6 +154,10 @@ final class ProcessRunner {
     private var runStartedAt: Date?
     private(set) var lastDurationSeconds: Double = 0
     private(set) var lastDetectedBranch: String?
+    private(set) var lastBuildSeconds: Double?
+    private(set) var lastInstallSeconds: Double?
+    private(set) var lastLaunchSeconds: Double?
+    private(set) var lastInjectedABI: String?
     var lastRecordedExitCode: Int32 { lastExitCode ?? -1 }
     var lastArtifactPath: String? { packageURL?.path }
     private var didFail = false
@@ -149,6 +197,11 @@ final class ProcessRunner {
         self.outputScroll = scroll
         self.outputView = text
         setupUI()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        elapsedTimer?.invalidate()
     }
 
     private func setupUI() {
@@ -214,6 +267,41 @@ final class ProcessRunner {
         title.stringValue = isBuild ? L("构建输出", "Build Output") : L("执行输出", "Output")
     }
 
+    private func startElapsedTimer(taskName: String) {
+        stopElapsedTimer()
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self, self.isRunning, !self.isStopping, let started = self.runStartedAt else { return }
+            let elapsed = Int(max(0, Date().timeIntervalSince(started)))
+            guard elapsed >= 1 else { return }
+            let text = elapsed < 60 ? "\(elapsed)s" : "\(elapsed / 60)m \(elapsed % 60)s"
+            self.statusPill.set(.running, "执行中 · \(taskName) · \(text)")
+        }
+        timer.tolerance = 0.25
+        RunLoop.main.add(timer, forMode: .common)
+        elapsedTimer = timer
+    }
+
+    private func stopElapsedTimer() {
+        elapsedTimer?.invalidate()
+        elapsedTimer = nil
+    }
+
+    private func enqueueOutput(_ text: String, isErrorStream: Bool, needsConfirmation: Bool, generation: Int) {
+        let shouldSchedule = outputBuffer.append(.init(text: text, isErrorStream: isErrorStream, needsConfirmation: needsConfirmation))
+        if shouldSchedule {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.033) { [weak self] in
+                guard let self, self.runGeneration == generation else { return }
+                self.flushPendingOutput()
+            }
+        }
+    }
+
+    private func flushPendingOutput() {
+        let batch = outputBuffer.drain()
+        guard !batch.isEmpty else { return }
+        processOutputBatch(batch)
+    }
+
     func run(_ url: URL, arguments: [String], name: String, workingDirectory: URL, needsConfirmation: Bool, packageExtension: String? = nil) {
         guard !isRunning else {
             onAlert?("仍有任务在运行", "请等待当前任务结束或先停止它。")
@@ -240,7 +328,11 @@ final class ProcessRunner {
         process.standardError = stderrPipe
         process.standardInput = input ?? FileHandle.nullDevice
 
+        runGeneration += 1
+        let generation = runGeneration
+        outputBuffer.reset()
         resetErrorState()
+        isStopping = false
         runStartedAt = Date()
         lastDurationSeconds = 0
         lastDetectedBranch = nil
@@ -266,12 +358,15 @@ final class ProcessRunner {
             updateErrorIndicators()
             statusPill.set(.failure, "启动失败 · \(name)")
             stopButton.isHidden = true
+            onStateChange?()
+            onProcessFinished?(false)
             onSelfTestCheck?()
             return
         }
 
         activeProcess = process
         confirmationInput = input?.fileHandleForWriting
+        startElapsedTimer(taskName: name)
         onStateChange?()
 
         let readGroup = DispatchGroup()
@@ -292,17 +387,13 @@ final class ProcessRunner {
                     pending.append(chunk[...end])
                     let text = String(decoding: pending, as: UTF8.self)
                     pending = Data(chunk.dropFirst(end - chunk.startIndex + 1))
-                    DispatchQueue.main.sync {
-                        self?.handleOutputChunk(text, isErrorStream: isErrorStream,
-                                                needsConfirmation: needsConfirmation)
-                    }
+                    self?.enqueueOutput(text, isErrorStream: isErrorStream,
+                                        needsConfirmation: needsConfirmation, generation: generation)
                 }
                 let tail = String(decoding: pending, as: UTF8.self)
                 if !tail.isEmpty {
-                    DispatchQueue.main.async {
-                        self?.handleOutputChunk(tail, isErrorStream: isErrorStream,
-                                                needsConfirmation: needsConfirmation)
-                    }
+                    self?.enqueueOutput(tail, isErrorStream: isErrorStream,
+                                        needsConfirmation: needsConfirmation, generation: generation)
                 }
             }
         }
@@ -315,6 +406,8 @@ final class ProcessRunner {
             ToolboxProcesses.finished(process)
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.stopElapsedTimer()
+                self.flushPendingOutput()
                 self.finishConfirmation(nil)
                 let success = process.terminationReason == .exit && process.terminationStatus == 0
                 self.lastExitCode = process.terminationStatus
@@ -334,6 +427,7 @@ final class ProcessRunner {
                 self.statusPill.set(success ? .success : .failure, "\(success ? "已完成" : "执行失败") · \(name)")
                 self.stopButton.isHidden = true
                 self.activeProcess = nil
+                self.isStopping = false
                 self.onStateChange?()
                 self.onProcessFinished?(success)
                 self.onSelfTestCheck?()
@@ -350,7 +444,14 @@ final class ProcessRunner {
         container.isHidden = false
         packageExtension = nil
 
+        runGeneration += 1
+        let generation = runGeneration
+        outputBuffer.reset()
         resetErrorState()
+        isStopping = false
+        runStartedAt = Date()
+        lastDurationSeconds = 0
+        lastDetectedBranch = nil
         hasRealOutput = true
         copyOutputButton.isEnabled = true
         clearButton.isEnabled = true
@@ -364,38 +465,43 @@ final class ProcessRunner {
 
         let context = NativeTaskContext(
             emitter: { [weak self] text, isError in
-                DispatchQueue.main.async {
-                    self?.handleOutputChunk(text, isErrorStream: isError, needsConfirmation: false)
-                }
+                self?.enqueueOutput(text, isErrorStream: isError, needsConfirmation: false, generation: generation)
             },
             promptTrigger: { [weak self] prompt in
-                DispatchQueue.main.async {
-                    self?.handleOutputChunk(prompt, isErrorStream: false, needsConfirmation: needsConfirmation)
-                }
+                self?.enqueueOutput(prompt, isErrorStream: false, needsConfirmation: needsConfirmation, generation: generation)
             }
         )
         activeNativeTask = context
+        startElapsedTimer(taskName: name)
         onStateChange?()
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let status = body(context)
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.stopElapsedTimer()
+                self.flushPendingOutput()
                 self.confirmationRow.isHidden = true
                 self.slideToConfirm.reset()
                 let success = status == 0 && !context.isCancelled
                 self.lastExitCode = status
+                let elapsed = self.runStartedAt.map { max(0, Date().timeIntervalSince($0)) } ?? 0
+                self.lastDurationSeconds = elapsed
                 self.didFail = !success
                 if !success {
                     self.highlightStderrRanges()
                 }
-                let summary = success ? "\n执行结束。\n" : (context.isCancelled ? "\n任务已停止。\n" : "\n执行失败，退出码 \(status)。\n")
+                let durationText = BuildHistoryStore.formatDuration(elapsed)
+                let summary = success
+                    ? "\n执行结束（耗时 \(durationText)）。\n"
+                    : (context.isCancelled ? "\n任务已停止（耗时 \(durationText)）。\n" : "\n执行失败，退出码 \(status)（耗时 \(durationText)）。\n")
                 self.appendOutput(summary, color: success ? .systemGreen : .systemRed, isError: !success)
                 self.revealButton.isHidden = true
                 self.updateErrorIndicators()
                 self.statusPill.set(success ? .success : .failure, "\(success ? "已完成" : (context.isCancelled ? "已停止" : "执行失败")) · \(name)")
                 self.stopButton.isHidden = true
                 self.activeNativeTask = nil
+                self.isStopping = false
                 self.onStateChange?()
                 self.onProcessFinished?(success)
                 self.onSelfTestCheck?()
@@ -404,6 +510,7 @@ final class ProcessRunner {
     }
 
     func terminate() {
+        isStopping = true
         if let activeNativeTask {
             statusPill.set(.running, "正在停止…")
             activeNativeTask.cancel()
@@ -411,7 +518,10 @@ final class ProcessRunner {
         }
         guard let activeProcess, activeProcess.isRunning else { return }
         statusPill.set(.running, "正在停止…")
-        activeProcess.terminate()
+        let pid = activeProcess.processIdentifier
+        DispatchQueue.global(qos: .userInitiated).async {
+            ToolboxProcesses.terminateTree(pid: pid, graceMilliseconds: 250)
+        }
     }
 
     func finishConfirmation(_ response: String?) {
@@ -433,47 +543,75 @@ final class ProcessRunner {
         }
     }
 
-    private func handleOutputChunk(_ text: String, isErrorStream: Bool, needsConfirmation: Bool) {
+    private func processOutputBatch(_ entries: [OutputBuffer.Entry]) {
         if !hasRealOutput {
             hasRealOutput = true
             copyOutputButton.isEnabled = true
         }
         let follow = isAtEnd
         let storage = outputView.textStorage
-        storage?.beginEditing()
-        let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-        for (index, rawLine) in lines.enumerated() {
-            let line = String(rawLine)
-            let suffix = index < lines.count - 1 ? "\n" : ""
-            if line.isEmpty && suffix.isEmpty { continue }
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !isErrorStream {
-                if self.lastDetectedBranch == nil, let branchRange = line.range(of: "当前分支 ") {
-                    let candidate = line[branchRange.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !candidate.isEmpty { self.lastDetectedBranch = candidate }
-                }
-                if let packageExtension, line.hasPrefix("打包完成：/") {
-                    let path = String(line.dropFirst("打包完成：".count))
-                    let url = URL(fileURLWithPath: path)
-                    if url.pathExtension.lowercased() == packageExtension { packageURL = url }
-                }
+        let baseOffset = storage?.length ?? (outputView.string as NSString).length
+        let combined = NSMutableAttributedString()
+        var currentOffset = baseOffset
+        var shouldShowConfirmation = false
+
+        for entry in entries {
+            let text = entry.text
+            let isErrorStream = entry.isErrorStream
+            if entry.needsConfirmation && text.contains("输入 CLEAN 移到废纸篓") {
+                shouldShowConfirmation = true
             }
-            let isMatchedError = !trimmed.isEmpty && Self.isLikelyErrorLine(trimmed)
-            if isMatchedError {
-                matchedErrorCount += 1
-                if matchedErrorLines.count < 120 { matchedErrorLines.append(line) }
-            } else if isErrorStream && !trimmed.isEmpty {
-                if stderrLines.count < 120 { stderrLines.append(line) }
-            }
-            let range = appendOutput(line + suffix, isError: isMatchedError, inBatch: true)
-            if isMatchedError && firstMatchedRange == nil { firstMatchedRange = range }
-            if isErrorStream && !isMatchedError && !trimmed.isEmpty && stderrTextRanges.count < 120 {
-                stderrTextRanges.append(range)
+            let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            for (index, rawLine) in lines.enumerated() {
+                let line = String(rawLine)
+                let suffix = index < lines.count - 1 ? "\n" : ""
+                if line.isEmpty && suffix.isEmpty { continue }
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !isErrorStream {
+                    if self.lastDetectedBranch == nil, let branchRange = line.range(of: "当前分支 ") {
+                        let candidate = line[branchRange.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !candidate.isEmpty { self.lastDetectedBranch = candidate }
+                    }
+                    if self.lastInjectedABI == nil, let abi = Self.parseInjectedABI(from: line) {
+                        self.lastInjectedABI = abi
+                    }
+                    if line.hasPrefix("[阶段耗时]"), let phases = Self.parsePhaseMetrics(from: line) {
+                        if let b = phases.build { self.lastBuildSeconds = b }
+                        if let i = phases.install { self.lastInstallSeconds = i }
+                        if let l = phases.launch { self.lastLaunchSeconds = l }
+                    }
+                    if let packageExtension, line.hasPrefix("打包完成：/") {
+                        let path = String(line.dropFirst("打包完成：".count))
+                        let url = URL(fileURLWithPath: path)
+                        if url.pathExtension.lowercased() == packageExtension { packageURL = url }
+                    }
+                }
+                let isMatchedError = !trimmed.isEmpty && Self.isLikelyErrorLine(trimmed)
+                if isMatchedError {
+                    matchedErrorCount += 1
+                    if matchedErrorLines.count < 120 { matchedErrorLines.append(line) }
+                } else if isErrorStream && !trimmed.isEmpty {
+                    if stderrLines.count < 120 { stderrLines.append(line) }
+                }
+                let piece = line + suffix
+                let pieceLen = (piece as NSString).length
+                let range = NSRange(location: currentOffset, length: pieceLen)
+                currentOffset += pieceLen
+                combined.append(NSAttributedString(string: piece, attributes: isMatchedError ? Self.errorAttributes : Self.regularAttributes))
+                if isMatchedError && firstMatchedRange == nil { firstMatchedRange = range }
+                if isErrorStream && !isMatchedError && !trimmed.isEmpty && stderrTextRanges.count < 120 {
+                    stderrTextRanges.append(range)
+                }
             }
         }
-        storage?.endEditing()
+
+        if combined.length > 0 {
+            storage?.beginEditing()
+            storage?.append(combined)
+            storage?.endEditing()
+        }
         if follow { scrollToEnd() } else { latestButton.isHidden = false }
-        if needsConfirmation, text.contains("输入 CLEAN 移到废纸篓") {
+        if shouldShowConfirmation {
             slideToConfirm.reset()
             confirmationRow.isHidden = false
         }
@@ -559,6 +697,7 @@ final class ProcessRunner {
     var canClearOutput: Bool { clearButton.isEnabled }
 
     func clearOutput() {
+        outputBuffer.reset()
         outputView.string = ""
         hasRealOutput = false
         copyOutputButton.isEnabled = false
@@ -569,9 +708,37 @@ final class ProcessRunner {
         }
     }
 
+    static func parseInjectedABI(from line: String) -> String? {
+        guard line.contains("定向架构加速"),
+              let open = line.firstIndex(of: "("),
+              let close = line[open...].firstIndex(of: ")"),
+              close > line.index(after: open) else { return nil }
+        let abi = line[line.index(after: open)..<close].trimmingCharacters(in: .whitespacesAndNewlines)
+        return abi.isEmpty ? nil : abi
+    }
+
+    static func parsePhaseMetrics(from line: String) -> (build: Double?, install: Double?, launch: Double?)? {
+        guard line.hasPrefix("[阶段耗时]") else { return nil }
+        func extract(_ label: String) -> Double? {
+            guard let range = line.range(of: label) else { return nil }
+            let rest = line[range.upperBound...].drop(while: { $0 == " " })
+            let num = rest.prefix(while: { ($0 >= "0" && $0 <= "9") || $0 == "." })
+            return Double(num)
+        }
+        let b = extract("编译 ")
+        let i = extract("安装 ")
+        let l = extract("启动 ")
+        if b == nil && i == nil && l == nil { return nil }
+        return (b, i, l)
+    }
+
     private func resetErrorState() {
         firstMatchedRange = nil
         packageURL = nil
+        lastBuildSeconds = nil
+        lastInstallSeconds = nil
+        lastLaunchSeconds = nil
+        lastInjectedABI = nil
         revealButton.isHidden = true
         latestButton.isHidden = true
         matchedErrorCount = 0

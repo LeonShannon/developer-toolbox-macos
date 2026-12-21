@@ -658,6 +658,7 @@ final class HealthController: NSObject, NSMenuDelegate, UNUserNotificationCenter
                 let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
                     self?.tick()
                 }
+                timer.tolerance = 0.25
                 RunLoop.main.add(timer, forMode: .common)
                 tickTimer = timer
             }
@@ -1473,14 +1474,18 @@ final class HealthController: NSObject, NSMenuDelegate, UNUserNotificationCenter
     // MARK: - 刷新界面
 
     private func emitSnapshot(forceUI: Bool = false) {
-        let snap = snapshot()
         let isPageVisible = healthPageView?.window?.isVisible == true
             && healthPageView?.isHiddenOrHasHiddenAncestor == false
+        let needsMenuBar = healthStatusItem != nil
+        guard forceUI || isPageVisible || needsMenuBar else { return }
+        let snap = snapshot()
         if forceUI || isPageVisible {
             healthPageView?.apply(snap)
             headerControls?.apply(snap)
         }
-        updateMenuBarButton(snap)
+        if needsMenuBar {
+            updateMenuBarButton(snap)
+        }
     }
 
     static func formatClock(_ seconds: Int) -> String {

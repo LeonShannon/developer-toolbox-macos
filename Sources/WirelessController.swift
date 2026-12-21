@@ -208,7 +208,7 @@ enum WirelessManager {
         guard FileManager.default.isExecutableFile(atPath: Paths.adb.path) else {
             return ([], L("未找到 adb，请确认已安装 Android SDK Platform-Tools。", "adb not found. Please install Android SDK Platform-Tools."))
         }
-        let result = Shell.run(Paths.adb, ["mdns", "services"])
+        let result = Shell.run(Paths.adb, ["mdns", "services"], timeout: 5.0)
         if result.status != 0 {
             let detail = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
             return ([], detail.isEmpty ? L("mDNS 扫描失败。", "mDNS scan failed.") : detail)
@@ -222,7 +222,7 @@ enum WirelessManager {
             guard FileManager.default.isExecutableFile(atPath: Paths.adb.path) else {
                 return ActionResult(success: false, message: L("未找到 adb。", "adb not found."), endpoint: nil)
             }
-            let result = Shell.run(Paths.adb, ["connect", endpoint])
+            let result = Shell.run(Paths.adb, ["connect", endpoint], timeout: 8.0)
             let text = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
             let ok = result.status == 0
                 && (text.localizedCaseInsensitiveContains("connected to")
@@ -237,7 +237,7 @@ enum WirelessManager {
             guard FileManager.default.isExecutableFile(atPath: Paths.hdc.path) else {
                 return ActionResult(success: false, message: L("未找到 hdc（请确认已安装 DevEco Studio）。", "hdc not found (DevEco Studio required)."), endpoint: nil)
             }
-            let result = Shell.run(Paths.hdc, ["tconn", endpoint])
+            let result = Shell.run(Paths.hdc, ["tconn", endpoint], timeout: 8.0)
             let text = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
             let lowered = text.lowercased()
             let ok = result.status == 0
@@ -246,7 +246,7 @@ enum WirelessManager {
                 && (lowered.contains("connect ok") || lowered.contains("already connected") || text.isEmpty)
             if ok {
                 WirelessDeviceStore.record(platform: .harmony, endpoint: endpoint, label: label)
-                let targetsOut = Shell.run(Paths.hdc, ["list", "targets", "-v"]).output
+                let targetsOut = Shell.run(Paths.hdc, ["list", "targets", "-v"], timeout: 4.0).output
                 if let state = harmonyTargetState(for: endpoint, in: targetsOut),
                    state.caseInsensitiveCompare("Unauthorized") == .orderedSame {
                     return ActionResult(
@@ -270,7 +270,7 @@ enum WirelessManager {
         guard !cleanCode.isEmpty else {
             return ActionResult(success: false, message: L("请输入配对码。", "Please enter the pairing code."), endpoint: nil)
         }
-        let result = Shell.run(Paths.adb, ["pair", endpoint, cleanCode])
+        let result = Shell.run(Paths.adb, ["pair", endpoint, cleanCode], timeout: 10.0)
         let text = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
         let ok = result.status == 0 && text.localizedCaseInsensitiveContains("successfully paired")
         if ok {
@@ -282,7 +282,7 @@ enum WirelessManager {
     static func disconnect(platform: Device.Platform, serial: String) -> ActionResult {
         switch platform {
         case .android:
-            let result = Shell.run(Paths.adb, ["disconnect", serial])
+            let result = Shell.run(Paths.adb, ["disconnect", serial], timeout: 5.0)
             let text = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
             return ActionResult(
                 success: result.status == 0,
@@ -290,7 +290,7 @@ enum WirelessManager {
                 endpoint: nil
             )
         case .harmony:
-            let result = Shell.run(Paths.hdc, ["tconn", serial, "-remove"])
+            let result = Shell.run(Paths.hdc, ["tconn", serial, "-remove"], timeout: 5.0)
             let text = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
             let ok = result.status == 0 && !text.lowercased().contains("fail")
             return ActionResult(
@@ -308,13 +308,13 @@ enum WirelessManager {
             guard FileManager.default.isExecutableFile(atPath: Paths.adb.path) else {
                 return ActionResult(success: false, message: L("未找到 adb。", "adb not found."), endpoint: nil)
             }
-            let routeOut = Shell.run(Paths.adb, ["-s", device.serial, "shell", "ip", "route"]).output
+            let routeOut = Shell.run(Paths.adb, ["-s", device.serial, "shell", "ip", "route"], timeout: 4.0).output
             let ip = parseIPv4(from: routeOut)
-                ?? parseIPv4(from: Shell.run(Paths.adb, ["-s", device.serial, "shell", "ip", "-f", "inet", "addr", "show", "wlan0"]).output)
+                ?? parseIPv4(from: Shell.run(Paths.adb, ["-s", device.serial, "shell", "ip", "-f", "inet", "addr", "show", "wlan0"], timeout: 4.0).output)
             guard let ip else {
                 return ActionResult(success: false, message: L("未获取到手机 Wi-Fi IP，请确认手机与 Mac 在同一局域网。", "Could not read Wi-Fi IP. Make sure phone and Mac share the same Wi-Fi."), endpoint: nil)
             }
-            let tcpip = Shell.run(Paths.adb, ["-s", device.serial, "tcpip", "\(port)"])
+            let tcpip = Shell.run(Paths.adb, ["-s", device.serial, "tcpip", "\(port)"], timeout: 6.0)
             guard tcpip.status == 0 else {
                 let msg = tcpip.output.trimmingCharacters(in: .whitespacesAndNewlines)
                 return ActionResult(success: false, message: msg.isEmpty ? L("开启无线端口失败。", "Failed to enable TCP/IP mode.") : msg, endpoint: nil)
@@ -331,14 +331,14 @@ enum WirelessManager {
             guard FileManager.default.isExecutableFile(atPath: Paths.hdc.path) else {
                 return ActionResult(success: false, message: L("未找到 hdc。", "hdc not found."), endpoint: nil)
             }
-            let ifconfigOut = Shell.run(Paths.hdc, ["-t", device.serial, "shell", "ifconfig", "wlan0"]).output
+            let ifconfigOut = Shell.run(Paths.hdc, ["-t", device.serial, "shell", "ifconfig", "wlan0"], timeout: 4.0).output
             let ip = parseIPv4(from: ifconfigOut)
-                ?? parseIPv4(from: Shell.run(Paths.hdc, ["-t", device.serial, "shell", "ip", "-f", "inet", "addr", "show", "wlan0"]).output)
-                ?? parseIPv4(from: Shell.run(Paths.hdc, ["-t", device.serial, "shell", "ip", "route"]).output)
+                ?? parseIPv4(from: Shell.run(Paths.hdc, ["-t", device.serial, "shell", "ip", "-f", "inet", "addr", "show", "wlan0"], timeout: 4.0).output)
+                ?? parseIPv4(from: Shell.run(Paths.hdc, ["-t", device.serial, "shell", "ip", "route"], timeout: 4.0).output)
             guard let ip else {
                 return ActionResult(success: false, message: L("未获取到鸿蒙设备 Wi-Fi IP，请确认设备与 Mac 在同一局域网。", "Could not read Wi-Fi IP. Make sure device and Mac share the same Wi-Fi."), endpoint: nil)
             }
-            let tmode = Shell.run(Paths.hdc, ["-t", device.serial, "tmode", "port", "\(port)"])
+            let tmode = Shell.run(Paths.hdc, ["-t", device.serial, "tmode", "port", "\(port)"], timeout: 6.0)
             guard tmode.status == 0, !tmode.output.lowercased().contains("fail") else {
                 let msg = tmode.output.trimmingCharacters(in: .whitespacesAndNewlines)
                 return ActionResult(success: false, message: msg.isEmpty ? L("开启鸿蒙无线端口失败。", "Failed to switch HarmonyOS device to TCP mode.") : msg, endpoint: nil)
