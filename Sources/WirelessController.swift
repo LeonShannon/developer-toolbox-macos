@@ -99,6 +99,74 @@ enum WirelessDeviceStore {
     }
 }
 
+// MARK: - 无线调试诊断日志（复用 AppLog，同步写入 toolbox.log 与 wireless.log）
+
+enum WirelessLog {
+    static var logFileURL: URL { AppLog.wirelessLogURL }
+    static var displayPath: String { AppLog.displayPath(for: AppLog.wirelessLogURL) }
+
+    static func makeSessionID(prefix: String) -> String {
+        AppLog.makeSessionID(prefix: prefix)
+    }
+
+    static func write(
+        _ message: String,
+        level: String = "INFO",
+        session: String? = nil,
+        to customFileURL: URL? = nil,
+        bypassRuntimeGuard: Bool = false
+    ) {
+        let parsedLevel = AppLog.Level(rawValue: level) ?? .info
+        AppLog.write(
+            message,
+            level: parsedLevel,
+            category: .wireless,
+            session: session,
+            to: customFileURL,
+            bypassRuntimeGuard: bypassRuntimeGuard
+        )
+    }
+
+    static func compactOutput(_ output: String, maxLength: Int = 600) -> String {
+        AppLog.compactOutput(output, maxLength: maxLength)
+    }
+
+    static func runCommand(
+        _ executable: URL,
+        _ arguments: [String],
+        timeout: TimeInterval? = nil,
+        session: String? = nil,
+        redactedArguments: [String]? = nil
+    ) -> (status: Int32, output: String) {
+        AppLog.runCommand(
+            executable,
+            arguments,
+            timeout: timeout,
+            category: .wireless,
+            session: session,
+            redactedArguments: redactedArguments
+        )
+    }
+
+    static func runUnitSelfTest() -> Bool {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("toolbox-wireless-log-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileURL = tempDir.appendingPathComponent("wireless.log")
+
+        write("hello wireless", level: "INFO", session: "switch#test01", to: fileURL, bypassRuntimeGuard: true)
+        write("second line", level: "WARN", session: "switch#test01", to: fileURL, bypassRuntimeGuard: true)
+        guard let content = try? String(contentsOf: fileURL, encoding: .utf8),
+              content.contains("[INFO] [wireless] [switch#test01] hello wireless"),
+              content.contains("[WARN] [wireless] [switch#test01] second line"),
+              compactOutput("line1\nline2\n") == "line1 | line2",
+              compactOutput("   ") == "<empty>" else {
+            return false
+        }
+        return true
+    }
+}
+
 // MARK: - 无线连接与解析服务
 
 enum WirelessManager {
@@ -392,49 +460,75 @@ enum WirelessManager {
 
     /// 非阻塞 POSIX TCP 端口探针，毫秒级确认设备端 `adbd` / `hdcd` 是否已监听目标端口。
     static func isTCPPortOpen(host: String, port: Int, timeoutMilliseconds: Int32 = 350) -> Bool {
-        guard (1...65535).contains(port) else { return false }
+        probeTCPPort(host: host, port: port, timeoutMilliseconds: timeoutMilliseconds).open
+    }
+
+    private static func probeTCPPort(host: String, port: Int, timeoutMilliseconds: Int32 = 350) -> (open: Bool, reason: String) {
+        guard (1...65535).contains(port) else { return (false, "invalid port \(port)") }
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = in_port_t(UInt16(port).bigEndian)
-        guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else { return false }
+        guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else { return (false, "invalid IPv4 \(host)") }
 
         let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
+        guard fd >= 0 else { return (false, "socket errno=\(errno) (\(String(cString: strerror(errno))))") }
         defer { close(fd) }
 
         let existingFlags = fcntl(fd, F_GETFL, 0)
-        guard existingFlags >= 0, fcntl(fd, F_SETFL, existingFlags | O_NONBLOCK) == 0 else { return false }
+        guard existingFlags >= 0, fcntl(fd, F_SETFL, existingFlags | O_NONBLOCK) == 0 else {
+            return (false, "fcntl errno=\(errno) (\(String(cString: strerror(errno))))")
+        }
 
         let connectResult = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        if connectResult == 0 { return true }
-        guard errno == EINPROGRESS else { return false }
+        if connectResult == 0 { return (true, "connected") }
+        let connectErr = errno
+        guard connectErr == EINPROGRESS else {
+            return (false, "connect errno=\(connectErr) (\(String(cString: strerror(connectErr))))")
+        }
 
         var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
         let pollResult = Darwin.poll(&pfd, 1, timeoutMilliseconds)
-        guard pollResult > 0 else { return false }
+        if pollResult == 0 { return (false, "poll timeout (\(timeoutMilliseconds)ms)") }
+        guard pollResult > 0 else {
+            let pollErr = errno
+            return (false, "poll errno=\(pollErr) (\(String(cString: strerror(pollErr))))")
+        }
 
         var socketError: Int32 = 0
         var errorLen = socklen_t(MemoryLayout<Int32>.size)
-        guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &errorLen) == 0 else { return false }
-        return socketError == 0
+        guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &errorLen) == 0 else {
+            let optErr = errno
+            return (false, "getsockopt errno=\(optErr) (\(String(cString: strerror(optErr))))")
+        }
+        if socketError == 0 { return (true, "connected") }
+        return (false, "so_error=\(socketError) (\(String(cString: strerror(socketError))))")
     }
 
     /// 轮询等待候选 IP 中任意一个的 TCP 端口进入监听状态，返回最先就绪的 IP。
     private static func waitForReadyHost(
         candidates: [String],
         port: Int,
-        timeout: TimeInterval = 6.0
+        timeout: TimeInterval = 6.0,
+        session: String? = nil
     ) -> String? {
-        let deadline = Date().addingTimeInterval(timeout)
+        let startedAt = Date()
+        let deadline = startedAt.addingTimeInterval(timeout)
         var interval: TimeInterval = 0.2
+        var rounds = 0
+        var lastReasons: [String: String] = [:]
         repeat {
+            rounds += 1
             for host in candidates {
-                if isTCPPortOpen(host: host, port: port, timeoutMilliseconds: 300) {
+                let probe = probeTCPPort(host: host, port: port, timeoutMilliseconds: 300)
+                lastReasons[host] = probe.reason
+                if probe.open {
+                    let elapsedMs = Int((Date().timeIntervalSince(startedAt) * 1000).rounded())
+                    WirelessLog.write("waitForReadyHost: \(host):\(port) OPEN after \(rounds) round(s) (\(elapsedMs)ms)", session: session)
                     return host
                 }
             }
@@ -443,30 +537,34 @@ enum WirelessManager {
             Thread.sleep(forTimeInterval: min(interval, remaining))
             interval = min(interval + 0.1, 0.5)
         } while Date() < deadline
+        let elapsedMs = Int((Date().timeIntervalSince(startedAt) * 1000).rounded())
+        let detail = candidates.map { "\($0):\(port)=\(lastReasons[$0] ?? "unknown")" }.joined(separator: "; ")
+        WirelessLog.write("waitForReadyHost: TIMEOUT after \(rounds) round(s) (\(elapsedMs)ms) [\(detail)]", level: "WARN", session: session)
         return nil
     }
 
-    private static func collectAndroidIPs(serial: String, macIPs: [String]) -> [String] {
+    private static func collectAndroidIPs(serial: String, macIPs: [String], session: String? = nil) -> [String] {
         var collected: [String] = []
         let primaryCommands: [[String]] = [
             ["-s", serial, "shell", "ip", "-f", "inet", "addr", "show", "wlan0"],
             ["-s", serial, "shell", "ip", "route"],
         ]
         for args in primaryCommands {
-            let out = Shell.run(Paths.adb, args, timeout: 3.5).output
+            let out = WirelessLog.runCommand(Paths.adb, args, timeout: 3.5, session: session).output
             collected.append(contentsOf: parseIPv4Candidates(from: out))
         }
         var ranked = rankCandidateIPs(collected, macIPs: macIPs)
         // 如果主命令没拿到与 Mac 同网段的地址（例如 wlan1 或精简 ROM），继续补扫其他方式。
         let hasSameSubnet = ranked.contains { ip in macIPs.contains { isSameSlash24Subnet($0, ip) } }
         if ranked.isEmpty || !hasSameSubnet {
+            WirelessLog.write("collectAndroidIPs: primary candidates=\(ranked) lack same /24 subnet as macIPs=\(macIPs), running fallback commands", session: session)
             let fallbackCommands: [[String]] = [
                 ["-s", serial, "shell", "ip", "-4", "addr", "show"],
                 ["-s", serial, "shell", "ifconfig", "wlan0"],
                 ["-s", serial, "shell", "getprop", "dhcp.wlan0.ipaddress"],
             ]
             for args in fallbackCommands {
-                let out = Shell.run(Paths.adb, args, timeout: 3.5).output
+                let out = WirelessLog.runCommand(Paths.adb, args, timeout: 3.5, session: session).output
                 collected.append(contentsOf: parseIPv4Candidates(from: out))
             }
             ranked = rankCandidateIPs(collected, macIPs: macIPs)
@@ -474,7 +572,7 @@ enum WirelessManager {
         return ranked
     }
 
-    private static func collectHarmonyIPs(serial: String, macIPs: [String]) -> [String] {
+    private static func collectHarmonyIPs(serial: String, macIPs: [String], session: String? = nil) -> [String] {
         var collected: [String] = []
         let primaryCommands: [[String]] = [
             ["-t", serial, "shell", "ifconfig", "wlan0"],
@@ -482,18 +580,19 @@ enum WirelessManager {
             ["-t", serial, "shell", "ip", "route"],
         ]
         for args in primaryCommands {
-            let out = Shell.run(Paths.hdc, args, timeout: 3.5).output
+            let out = WirelessLog.runCommand(Paths.hdc, args, timeout: 3.5, session: session).output
             collected.append(contentsOf: parseIPv4Candidates(from: out))
         }
         var ranked = rankCandidateIPs(collected, macIPs: macIPs)
         let hasSameSubnet = ranked.contains { ip in macIPs.contains { isSameSlash24Subnet($0, ip) } }
         if ranked.isEmpty || !hasSameSubnet {
+            WirelessLog.write("collectHarmonyIPs: primary candidates=\(ranked) lack same /24 subnet as macIPs=\(macIPs), running fallback commands", session: session)
             let fallbackCommands: [[String]] = [
                 ["-t", serial, "shell", "ifconfig"],
                 ["-t", serial, "shell", "ip", "-4", "addr", "show"],
             ]
             for args in fallbackCommands {
-                let out = Shell.run(Paths.hdc, args, timeout: 3.5).output
+                let out = WirelessLog.runCommand(Paths.hdc, args, timeout: 3.5, session: session).output
                 collected.append(contentsOf: parseIPv4Candidates(from: out))
             }
             ranked = rankCandidateIPs(collected, macIPs: macIPs)
@@ -505,7 +604,8 @@ enum WirelessManager {
         candidates: [String],
         port: Int,
         macIPs: [String],
-        lastError: String
+        lastError: String,
+        portWasOpen: Bool = false
     ) -> String {
         guard let first = candidates.first else {
             return lastError
@@ -518,6 +618,12 @@ enum WirelessManager {
             )
         }
         let lowered = lastError.lowercased()
+        if portWasOpen && (lowered.contains("no route to host") || lowered.contains("unreachable") || lowered.contains("operation not permitted")) {
+            return L(
+                "端口 \(first):\(port) 已开启且工具箱可直连，但后台 adb/hdc 服务返回 No route to host，通常是被 macOS「本地网络」权限或代理拦截。请到「系统设置 → 隐私与安全性 → 本地网络」勾选开发工具箱与终端/IDE，或在终端执行 adb kill-server 后重试。",
+                "Port \(first):\(port) is open and reachable, but the background adb/hdc server got No route to host (typically blocked by macOS Local Network privacy or a proxy). Enable Local Network access in System Settings → Privacy & Security → Local Network, or run `adb kill-server` and retry."
+            )
+        }
         if lowered.contains("connection refused") || lowered.contains("refused") {
             return L(
                 "连接 \(first):\(port) 被拒绝：设备端无线调试端口尚未就绪或被系统关闭，请重新插拔数据线或开关开发者选项里的无线调试后重试。",
@@ -534,33 +640,75 @@ enum WirelessManager {
     }
 
     static func scanMdns() -> (services: [DiscoveredWirelessService], error: String?) {
+        let session = WirelessLog.makeSessionID(prefix: "mdns")
         guard FileManager.default.isExecutableFile(atPath: Paths.adb.path) else {
+            WirelessLog.write("adb not executable at \(Paths.adb.path)", level: "ERROR", session: session)
             return ([], L("未找到 adb，请确认已安装 Android SDK Platform-Tools。", "adb not found. Please install Android SDK Platform-Tools."))
         }
-        let result = Shell.run(Paths.adb, ["mdns", "services"], timeout: 5.0)
+        let result = WirelessLog.runCommand(Paths.adb, ["mdns", "services"], timeout: 5.0, session: session)
         if result.status != 0 {
             let detail = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
             return ([], detail.isEmpty ? L("mDNS 扫描失败。", "mDNS scan failed.") : detail)
         }
-        return (parseMdnsServices(result.output), nil)
+        let services = parseMdnsServices(result.output)
+        WirelessLog.write("mDNS discovered \(services.count) service(s): \(services.map(\.endpoint))", session: session)
+        return (services, nil)
     }
 
-    static func connect(platform: Device.Platform, endpoint: String, label: String? = nil) -> ActionResult {
-        connectAttempt(platform: platform, endpoint: endpoint, label: label, allowOfflineRepair: true)
+    static func connect(platform: Device.Platform, endpoint: String, label: String? = nil, session: String? = nil) -> ActionResult {
+        let activeSession = session ?? WirelessLog.makeSessionID(prefix: "conn")
+        if session == nil {
+            WirelessLog.write("connect start: platform=\(platform.rawValue) endpoint=\(endpoint) label=\(label ?? "-")", session: activeSession)
+        }
+        let result = connectAttempt(
+            platform: platform,
+            endpoint: endpoint,
+            label: label,
+            allowOfflineRepair: true,
+            allowServerRestart: true,
+            session: activeSession
+        )
+        if session == nil {
+            WirelessLog.write("connect end: success=\(result.success) needsAuth=\(result.needsAuthorization) message=\(result.message)", level: result.success ? "INFO" : "ERROR", session: activeSession)
+        }
+        return result
+    }
+
+    static func splitHostPort(_ endpoint: String) -> (host: String, port: Int)? {
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let colon = trimmed.lastIndex(of: ":") else { return nil }
+        let host = String(trimmed[..<colon])
+        let portString = String(trimmed[trimmed.index(after: colon)...])
+        guard !host.isEmpty, let port = Int(portString), (1...65535).contains(port) else { return nil }
+        return (host, port)
+    }
+
+    static func isLocalNetworkBlockError(_ message: String) -> Bool {
+        let lowered = message.lowercased()
+        let hints = [
+            "no route to host",
+            "operation not permitted",
+            "host is down",
+            "network is unreachable",
+        ]
+        return hints.contains { lowered.contains($0) }
     }
 
     private static func connectAttempt(
         platform: Device.Platform,
         endpoint: String,
         label: String?,
-        allowOfflineRepair: Bool
+        allowOfflineRepair: Bool,
+        allowServerRestart: Bool,
+        session: String?
     ) -> ActionResult {
         switch platform {
         case .android:
             guard FileManager.default.isExecutableFile(atPath: Paths.adb.path) else {
+                WirelessLog.write("adb not executable at \(Paths.adb.path)", level: "ERROR", session: session)
                 return ActionResult(success: false, message: L("未找到 adb。", "adb not found."), endpoint: nil)
             }
-            let result = Shell.run(Paths.adb, ["connect", endpoint], timeout: 6.0)
+            let result = WirelessLog.runCommand(Paths.adb, ["connect", endpoint], timeout: 6.0, session: session)
             let text = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
             let lowered = text.lowercased()
             let ok = result.status == 0
@@ -568,13 +716,23 @@ enum WirelessManager {
                 && !lowered.contains("cannot connect")
                 && !lowered.contains("failed to connect")
             if ok {
-                let devicesOut = Shell.run(Paths.adb, ["devices", "-l"], timeout: 3.0).output
-                if let state = androidTargetState(for: endpoint, in: devicesOut) {
+                let devicesOut = WirelessLog.runCommand(Paths.adb, ["devices", "-l"], timeout: 3.0, session: session).output
+                let parsedState = androidTargetState(for: endpoint, in: devicesOut)
+                WirelessLog.write("androidTargetState(\(endpoint)) = \(parsedState ?? "<missing>")", session: session)
+                if let state = parsedState {
                     let s = state.lowercased()
                     if s == "offline" && allowOfflineRepair {
-                        _ = Shell.run(Paths.adb, ["disconnect", endpoint], timeout: 3.0)
+                        WirelessLog.write("target \(endpoint) is offline; attempting disconnect + reconnect", level: "WARN", session: session)
+                        _ = WirelessLog.runCommand(Paths.adb, ["disconnect", endpoint], timeout: 3.0, session: session)
                         Thread.sleep(forTimeInterval: 0.25)
-                        return connectAttempt(platform: .android, endpoint: endpoint, label: label, allowOfflineRepair: false)
+                        return connectAttempt(
+                            platform: .android,
+                            endpoint: endpoint,
+                            label: label,
+                            allowOfflineRepair: false,
+                            allowServerRestart: allowServerRestart,
+                            session: session
+                        )
                     }
                     if s == "unauthorized" {
                         return ActionResult(
@@ -595,13 +753,33 @@ enum WirelessManager {
                 WirelessDeviceStore.record(platform: .android, endpoint: endpoint, label: label)
                 return ActionResult(success: true, message: L("已无线连接 \(endpoint)", "Connected to \(endpoint)"), endpoint: endpoint)
             }
+            if allowServerRestart && isLocalNetworkBlockError(lowered),
+               let (host, port) = splitHostPort(endpoint),
+               probeTCPPort(host: host, port: port, timeoutMilliseconds: 400).open {
+                WirelessLog.write(
+                    "adb connect hit local-network error ('\(text)') while direct TCP probe to \(endpoint) succeeded; restarting adb server to inherit Local Network permission",
+                    level: "WARN",
+                    session: session
+                )
+                _ = WirelessLog.runCommand(Paths.adb, ["kill-server"], timeout: 4.0, session: session)
+                _ = WirelessLog.runCommand(Paths.adb, ["start-server"], timeout: 6.0, session: session)
+                return connectAttempt(
+                    platform: .android,
+                    endpoint: endpoint,
+                    label: label,
+                    allowOfflineRepair: allowOfflineRepair,
+                    allowServerRestart: false,
+                    session: session
+                )
+            }
             return ActionResult(success: false, message: text.isEmpty ? L("连接 \(endpoint) 失败", "Failed to connect to \(endpoint)") : text, endpoint: nil)
 
         case .harmony:
             guard FileManager.default.isExecutableFile(atPath: Paths.hdc.path) else {
+                WirelessLog.write("hdc not executable at \(Paths.hdc.path)", level: "ERROR", session: session)
                 return ActionResult(success: false, message: L("未找到 hdc（请确认已安装 DevEco Studio）。", "hdc not found (DevEco Studio required)."), endpoint: nil)
             }
-            let result = Shell.run(Paths.hdc, ["tconn", endpoint], timeout: 6.0)
+            let result = WirelessLog.runCommand(Paths.hdc, ["tconn", endpoint], timeout: 6.0, session: session)
             let text = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
             let lowered = text.lowercased()
             let ok = result.status == 0
@@ -609,12 +787,22 @@ enum WirelessManager {
                 && !lowered.contains("fail")
                 && (lowered.contains("connect ok") || lowered.contains("already connected") || text.isEmpty)
             if ok {
-                let targetsOut = Shell.run(Paths.hdc, ["list", "targets", "-v"], timeout: 3.0).output
-                if let state = harmonyTargetState(for: endpoint, in: targetsOut) {
+                let targetsOut = WirelessLog.runCommand(Paths.hdc, ["list", "targets", "-v"], timeout: 3.0, session: session).output
+                let parsedState = harmonyTargetState(for: endpoint, in: targetsOut)
+                WirelessLog.write("harmonyTargetState(\(endpoint)) = \(parsedState ?? "<missing>")", session: session)
+                if let state = parsedState {
                     if state.caseInsensitiveCompare("Offline") == .orderedSame && allowOfflineRepair {
-                        _ = Shell.run(Paths.hdc, ["tconn", endpoint, "-remove"], timeout: 3.0)
+                        WirelessLog.write("harmony target \(endpoint) is Offline; attempting tconn -remove + reconnect", level: "WARN", session: session)
+                        _ = WirelessLog.runCommand(Paths.hdc, ["tconn", endpoint, "-remove"], timeout: 3.0, session: session)
                         Thread.sleep(forTimeInterval: 0.25)
-                        return connectAttempt(platform: .harmony, endpoint: endpoint, label: label, allowOfflineRepair: false)
+                        return connectAttempt(
+                            platform: .harmony,
+                            endpoint: endpoint,
+                            label: label,
+                            allowOfflineRepair: false,
+                            allowServerRestart: allowServerRestart,
+                            session: session
+                        )
                     }
                     if state.caseInsensitiveCompare("Unauthorized") == .orderedSame {
                         WirelessDeviceStore.record(platform: .harmony, endpoint: endpoint, label: label)
@@ -641,16 +829,26 @@ enum WirelessManager {
     }
 
     static func pairAndroid(endpoint: String, code: String) -> ActionResult {
+        let session = WirelessLog.makeSessionID(prefix: "pair")
+        WirelessLog.write("pairAndroid start: endpoint=\(endpoint)", session: session)
         guard FileManager.default.isExecutableFile(atPath: Paths.adb.path) else {
+            WirelessLog.write("adb not executable at \(Paths.adb.path)", level: "ERROR", session: session)
             return ActionResult(success: false, message: L("未找到 adb。", "adb not found."), endpoint: nil)
         }
         let cleanCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanCode.isEmpty else {
             return ActionResult(success: false, message: L("请输入配对码。", "Please enter the pairing code."), endpoint: nil)
         }
-        let result = Shell.run(Paths.adb, ["pair", endpoint, cleanCode], timeout: 10.0)
+        let result = WirelessLog.runCommand(
+            Paths.adb,
+            ["pair", endpoint, cleanCode],
+            timeout: 10.0,
+            session: session,
+            redactedArguments: ["pair", endpoint, "******"]
+        )
         let text = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
         let ok = result.status == 0 && text.localizedCaseInsensitiveContains("successfully paired")
+        WirelessLog.write("pairAndroid end: success=\(ok)", level: ok ? "INFO" : "ERROR", session: session)
         if ok {
             return ActionResult(success: true, message: L("配对成功，正在扫描可连接端口…", "Paired successfully. Scanning connect port…"), endpoint: endpoint)
         }
@@ -658,9 +856,11 @@ enum WirelessManager {
     }
 
     static func disconnect(platform: Device.Platform, serial: String) -> ActionResult {
+        let session = WirelessLog.makeSessionID(prefix: "disc")
+        WirelessLog.write("disconnect start: platform=\(platform.rawValue) serial=\(serial)", session: session)
         switch platform {
         case .android:
-            let result = Shell.run(Paths.adb, ["disconnect", serial], timeout: 5.0)
+            let result = WirelessLog.runCommand(Paths.adb, ["disconnect", serial], timeout: 5.0, session: session)
             let text = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
             return ActionResult(
                 success: result.status == 0,
@@ -668,7 +868,7 @@ enum WirelessManager {
                 endpoint: nil
             )
         case .harmony:
-            let result = Shell.run(Paths.hdc, ["tconn", serial, "-remove"], timeout: 5.0)
+            let result = WirelessLog.runCommand(Paths.hdc, ["tconn", serial, "-remove"], timeout: 5.0, session: session)
             let text = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
             let ok = result.status == 0 && !text.lowercased().contains("fail")
             return ActionResult(
@@ -687,8 +887,14 @@ enum WirelessManager {
         onProgress: ((String) -> Void)? = nil
     ) -> ActionResult {
         let startedAt = Date()
+        let session = WirelessLog.makeSessionID(prefix: "switch")
+        WirelessLog.write(
+            "switchUSBToWireless start: platform=\(device.platform.rawValue) label=\(device.label) serial=\(device.serial) port=\(port)",
+            session: session
+        )
         let toolURL = device.platform == .android ? Paths.adb : Paths.hdc
         guard FileManager.default.isExecutableFile(atPath: toolURL.path) else {
+            WirelessLog.write("tool not executable at \(toolURL.path)", level: "ERROR", session: session)
             return ActionResult(
                 success: false,
                 message: device.platform == .android ? L("未找到 adb。", "adb not found.") : L("未找到 hdc。", "hdc not found."),
@@ -698,11 +904,14 @@ enum WirelessManager {
 
         onProgress?(L("正在获取 \(device.label) 的局域网 IP…", "Reading Wi-Fi IP for \(device.label)…"))
         let macIPs = localMacLANIPv4s()
+        WirelessLog.write("localMacLANIPv4s=\(macIPs)", session: session)
         let candidates = device.platform == .android
-            ? collectAndroidIPs(serial: device.serial, macIPs: macIPs)
-            : collectHarmonyIPs(serial: device.serial, macIPs: macIPs)
+            ? collectAndroidIPs(serial: device.serial, macIPs: macIPs, session: session)
+            : collectHarmonyIPs(serial: device.serial, macIPs: macIPs, session: session)
+        WirelessLog.write("rankedCandidates=\(candidates)", session: session)
 
         guard !candidates.isEmpty else {
+            WirelessLog.write("switchUSBToWireless failed: no candidate Wi-Fi IP found", level: "ERROR", session: session)
             return ActionResult(
                 success: false,
                 message: device.platform == .android
@@ -718,11 +927,16 @@ enum WirelessManager {
         }
 
         // 快速通道：若目标端口已经监听，直接连接，避免重启 adbd/hdcd 造成短暂断连。
-        for host in candidates where isTCPPortOpen(host: host, port: port, timeoutMilliseconds: 250) {
+        for host in candidates {
+            let preProbe = probeTCPPort(host: host, port: port, timeoutMilliseconds: 250)
+            WirelessLog.write("fast-path probe \(host):\(port) -> open=\(preProbe.open) (\(preProbe.reason))", level: "DEBUG", session: session)
+            guard preProbe.open else { continue }
             let endpoint = "\(host):\(port)"
             onProgress?(L("检测到 \(endpoint) 已就绪，正在直连…", "Port open on \(endpoint), connecting…"))
-            let direct = connect(platform: device.platform, endpoint: endpoint, label: device.label)
+            let direct = connect(platform: device.platform, endpoint: endpoint, label: device.label, session: session)
             if direct.success {
+                let elapsed = String(format: "%.2fs", Date().timeIntervalSince(startedAt))
+                WirelessLog.write("switchUSBToWireless SUCCESS (fast-path): endpoint=\(endpoint) needsAuth=\(direct.needsAuthorization) elapsed=\(elapsed)", session: session)
                 return ActionResult(
                     success: true,
                     message: direct.needsAuthorization ? direct.message : formatSuccessMessage(endpoint),
@@ -730,39 +944,43 @@ enum WirelessManager {
                     needsAuthorization: direct.needsAuthorization
                 )
             }
+            WirelessLog.write("fast-path connect failed for \(endpoint): \(direct.message)", level: "WARN", session: session)
         }
 
         // 执行切模式命令；遇到超时或瞬时断开不立刻放弃，继续用 TCP 探针核实端口是否已开启。
         onProgress?(L("正在开启无线调试端口 \(port)…", "Enabling TCP/IP port \(port)…"))
         let modeResult: (status: Int32, output: String)
         if device.platform == .android {
-            modeResult = Shell.run(Paths.adb, ["-s", device.serial, "tcpip", "\(port)"], timeout: 6.0)
+            modeResult = WirelessLog.runCommand(Paths.adb, ["-s", device.serial, "tcpip", "\(port)"], timeout: 6.0, session: session)
         } else {
-            modeResult = Shell.run(Paths.hdc, ["-t", device.serial, "tmode", "port", "\(port)"], timeout: 6.0)
+            modeResult = WirelessLog.runCommand(Paths.hdc, ["-t", device.serial, "tmode", "port", "\(port)"], timeout: 6.0, session: session)
         }
         let modeMsg = modeResult.output.trimmingCharacters(in: .whitespacesAndNewlines)
         let modeFailed = modeResult.status != 0
             || (device.platform == .harmony && modeMsg.lowercased().contains("fail"))
-        if modeFailed && !shouldProbeAfterModeSwitchFailure(modeMsg) {
-            return ActionResult(
-                success: false,
-                message: modeMsg.isEmpty
+        if modeFailed {
+            let shouldProbe = shouldProbeAfterModeSwitchFailure(modeMsg)
+            WirelessLog.write("mode switch returned failure (status=\(modeResult.status)), shouldProbe=\(shouldProbe)", level: "WARN", session: session)
+            if !shouldProbe {
+                let finalMsg = modeMsg.isEmpty
                     ? (device.platform == .android ? L("开启无线端口失败。", "Failed to enable TCP/IP mode.") : L("开启鸿蒙无线端口失败。", "Failed to switch HarmonyOS device to TCP mode."))
-                    : modeMsg,
-                endpoint: nil
-            )
+                    : modeMsg
+                WirelessLog.write("switchUSBToWireless FAILED (fatal mode switch): \(finalMsg)", level: "ERROR", session: session)
+                return ActionResult(success: false, message: finalMsg, endpoint: nil)
+            }
         }
 
         // 用高频非阻塞 TCP 探针等待端口就绪（通常 0.2s~1.5s），告别死等 sleep(1.0)。
         let targetHint = candidates.first.map { "\($0):\(port)" } ?? ":\(port)"
         onProgress?(L("正在等待 \(targetHint) 端口就绪…", "Waiting for \(targetHint)…"))
-        let readyHost = waitForReadyHost(candidates: candidates, port: port, timeout: 6.0)
+        let readyHost = waitForReadyHost(candidates: candidates, port: port, timeout: 6.0, session: session)
         let connectOrder: [String]
         if let readyHost {
             connectOrder = [readyHost] + candidates.filter { $0 != readyHost }
         } else {
             connectOrder = candidates
         }
+        WirelessLog.write("connectOrder=\(connectOrder) readyHost=\(readyHost ?? "<none>")", session: session)
 
         var lastFailure = L("连接 \(targetHint) 失败", "Failed to connect to \(targetHint)")
         let backoffDelays: [TimeInterval] = [0.35, 0.7]
@@ -771,13 +989,16 @@ enum WirelessManager {
             let endpoint = "\(host):\(port)"
             let maxAttempts = (host == readyHost) ? 3 : 1
             for attempt in 0..<maxAttempts {
+                WirelessLog.write("connect attempt \(attempt + 1)/\(maxAttempts) -> \(endpoint)", session: session)
                 if attempt > 0 {
                     onProgress?(L("正在重试连接 \(endpoint)（\(attempt + 1)/\(maxAttempts)）…", "Retrying \(endpoint) (\(attempt + 1)/\(maxAttempts))…"))
                 } else {
                     onProgress?(L("正在无线连接 \(endpoint)…", "Connecting \(endpoint)…"))
                 }
-                let result = connect(platform: device.platform, endpoint: endpoint, label: device.label)
+                let result = connect(platform: device.platform, endpoint: endpoint, label: device.label, session: session)
                 if result.success {
+                    let elapsed = String(format: "%.2fs", Date().timeIntervalSince(startedAt))
+                    WirelessLog.write("switchUSBToWireless SUCCESS: endpoint=\(endpoint) needsAuth=\(result.needsAuthorization) elapsed=\(elapsed)", session: session)
                     return ActionResult(
                         success: true,
                         message: result.needsAuthorization ? result.message : formatSuccessMessage(endpoint),
@@ -786,6 +1007,7 @@ enum WirelessManager {
                     )
                 }
                 lastFailure = result.message
+                WirelessLog.write("connect attempt \(attempt + 1)/\(maxAttempts) failed for \(endpoint): \(lastFailure)", level: "WARN", session: session)
                 if attempt + 1 < maxAttempts, attempt < backoffDelays.count {
                     Thread.sleep(forTimeInterval: backoffDelays[attempt])
                 }
@@ -796,8 +1018,11 @@ enum WirelessManager {
             candidates: candidates,
             port: port,
             macIPs: macIPs,
-            lastError: lastFailure
+            lastError: lastFailure,
+            portWasOpen: readyHost != nil
         )
+        let elapsed = String(format: "%.2fs", Date().timeIntervalSince(startedAt))
+        WirelessLog.write("switchUSBToWireless FAILED (\(elapsed)): diagnosis=\(diagnosis) | lastError=\(lastFailure)", level: "ERROR", session: session)
         return ActionResult(success: false, message: diagnosis, endpoint: nil)
     }
 }
@@ -842,11 +1067,30 @@ final class WirelessController: NSObject {
     }
 
     func makeHeaderControls() -> NSStackView {
+        let logButton = ActionButton(L("查看日志", "Open Log"), symbol: "doc.text.magnifyingglass") { [weak self] in
+            self?.openWirelessLog()
+        }
+        logButton.toolTip = L("打开无线调试诊断日志（\(WirelessLog.displayPath)）", "Open wireless diagnostic log (\(WirelessLog.displayPath))")
         let scan = ActionButton(L("扫描无线设备", "Scan Wireless"), symbol: "antenna.radiowaves.left.and.right", style: .prominent) { [weak self] in
             self?.scanWirelessDevices()
         }
         scanButton = scan
-        return UI.hstack([statusPill, scan], spacing: 10)
+        return UI.hstack([statusPill, logButton, scan], spacing: 10)
+    }
+
+    private func openWirelessLog() {
+        let url = WirelessLog.logFileURL
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            ToastCenter.shared.show(
+                L("暂无无线调试日志", "No wireless log yet"),
+                detail: L("执行一次连接或转无线后会自动写入 \(WirelessLog.displayPath)", "Log will be written to \(WirelessLog.displayPath) after the next wireless action"),
+                style: .info
+            )
+            return
+        }
+        if !NSWorkspace.shared.open(url) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
     }
 
     func updateConnectedDevices(_ devices: [Device]) {
@@ -1207,7 +1451,7 @@ final class WirelessController: NSObject {
                         }
                     }
                 } else {
-                    self.onAlert(L("无线连接失败", "Wireless Connection Failed"), result.message)
+                    self.onAlert(L("无线连接失败", "Wireless Connection Failed"), self.appendLogHint(result.message))
                 }
             }
         }
@@ -1225,7 +1469,7 @@ final class WirelessController: NSObject {
                     self.scanWirelessDevices()
                     self.onDevicesMutated()
                 } else {
-                    self.onAlert(L("无线配对失败", "Wireless Pairing Failed"), result.message)
+                    self.onAlert(L("无线配对失败", "Wireless Pairing Failed"), self.appendLogHint(result.message))
                 }
             }
         }
@@ -1268,9 +1512,13 @@ final class WirelessController: NSObject {
                         }
                     }
                 } else {
-                    self.onAlert(L("切换无线模式失败", "Switch to Wi-Fi Failed"), result.message)
+                    self.onAlert(L("切换无线模式失败", "Switch to Wi-Fi Failed"), self.appendLogHint(result.message))
                 }
             }
         }
+    }
+
+    private func appendLogHint(_ message: String) -> String {
+        "\(message)\n\n" + L("详细排查日志：\(WirelessLog.displayPath)", "Diagnostic log: \(WirelessLog.displayPath)")
     }
 }
