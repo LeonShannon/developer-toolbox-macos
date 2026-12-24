@@ -798,7 +798,7 @@ enum CleanupEngine {
         return result
     }
 
-    private static func configuredProjects(configURL: URL, mode: String, selected: String? = nil) throws -> [ProjectSpec] {
+    static func configuredProjects(configURL: URL, mode: String, selected: String? = nil) throws -> [ProjectSpec] {
         let values = loadPlistDictionary(from: configURL)
         guard !values.isEmpty else { return [] }
         var specs: [ProjectSpec] = []
@@ -932,7 +932,7 @@ enum CleanupEngine {
         return specs
     }
 
-    private static func agentCaches(scope: String) -> [ProjectSpec] {
+    static func agentCaches(scope: String) -> [ProjectSpec] {
         let home = Paths.home
         switch scope {
         case "opencode":
@@ -1209,7 +1209,7 @@ enum CleanupEngine {
 
     // MARK: - 候选目录扫描（支持可选并发，避免嵌套 concurrentPerform）
 
-    private static func scanCacheCandidates(
+    static func scanCacheCandidates(
         project: URL,
         roots: [String],
         days: Int,
@@ -2557,7 +2557,7 @@ enum CleanupEngine {
         }
     }
 
-    private static func createTempDirectory(prefix: String, in parent: URL) throws -> URL {
+    static func createTempDirectory(prefix: String, in parent: URL) throws -> URL {
         let template = parent.appendingPathComponent(prefix + "XXXXXXXX").path
         var buffer = Array(template.utf8CString)
         guard let created = mkdtemp(&buffer) else {

@@ -48,6 +48,15 @@ CATEGORY_DAYS = {
     "hvigor_cache": 21,
 }
 
+# 默认仅清理零构建影响类目；构建产物与 hvigor 缓存需显式 --include-build-caches 或 --only 指定。
+SAFE_DEFAULT_CATEGORIES = {
+    "migbot_outbox",
+    "spec_work",
+    "spec_screenshots",
+    "spec_cache",
+    "regression",
+}
+
 CATEGORY_LABEL = {
     "migbot_outbox": "migbot 遥测队列",
     "spec_work": "spec/a2h/_work 运行时产物",
@@ -134,9 +143,9 @@ def git_toplevel(path):
     try:
         out = subprocess.run(
             ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, check=True,
+            capture_output=True, text=True, check=True, timeout=10,
         ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return None
     return Path(out) if out else None
 
@@ -146,30 +155,40 @@ def is_ignored(project, relative):
     try:
         result = subprocess.run(
             ["git", "-C", str(project), "check-ignore", "-q", "--", relative],
-            capture_output=True,
+            capture_output=True, timeout=10,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return False
     return result.returncode == 0
 
 
-def unignored_sample(project, relative):
-    """检查路径下是否存在 tracked 或「未跟踪但未被 git 忽略」的文件（如 ! 反向规则）。
-
-    返回首个受保护文件的相对路径；全部被忽略则返回 None；判定失败返回错误说明。
-    """
+def unignored_samples_batch(project, relatives):
+    """单次批量检查多个相对目录是否存在 tracked 或未忽略文件，避免逐目录起子进程。"""
+    if not relatives:
+        return {}
+    protected = {}
     for flags in (("--cached",), ("--others", "--exclude-standard")):
         try:
             out = subprocess.run(
-                ["git", "-C", str(project), "ls-files", "-z", *flags, "--", relative],
-                capture_output=True, check=True,
+                ["git", "-C", str(project), "ls-files", "-z", *flags, "--", *relatives],
+                capture_output=True, check=True, timeout=15,
             ).stdout
-        except (OSError, subprocess.CalledProcessError):
-            return "<无法判定 git 状态>"
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            return {rel: "<无法判定 git 状态>" for rel in relatives}
         for raw in out.split(b"\0"):
-            if raw:
-                return os.fsdecode(raw)
-    return None
+            if not raw:
+                continue
+            found = os.fsdecode(raw)
+            for cand in relatives:
+                prefix = cand.rstrip("/") + "/"
+                if found == cand or found.startswith(prefix):
+                    protected.setdefault(cand, found)
+    return protected
+
+
+def unignored_sample(project, relative):
+    """检查单个路径下是否存在 tracked 或未忽略文件。"""
+    return unignored_samples_batch(project, [relative]).get(relative)
 
 
 def tracked_set(project, relative):
@@ -177,9 +196,9 @@ def tracked_set(project, relative):
     try:
         out = subprocess.run(
             ["git", "-C", str(project), "ls-files", "-z", "--", relative],
-            capture_output=True, check=True,
+            capture_output=True, check=True, timeout=15,
         ).stdout
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, subprocess.SubprocessError):
         return None  # None 表示判定失败，调用方须保守跳过
     return {os.fsdecode(raw) for raw in out.split(b"\0") if raw}
 
@@ -192,9 +211,9 @@ def ignored_set(project, relatives):
     try:
         result = subprocess.run(
             ["git", "-C", str(project), "check-ignore", "--stdin", "-z"],
-            input=payload, capture_output=True,
+            input=payload, capture_output=True, timeout=15,
         )
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return set()
     if result.returncode not in (0, 1):
         return set()
@@ -437,6 +456,7 @@ def scan_build_products(project, config, prefix, days):
         return [], []
     items, skipped = [], []
     cutoff = time.time() - days * 86400
+    valid_relatives = []
     for relative in dict.fromkeys(roots):
         if not isinstance(relative, str) or not safe_relative(relative):
             continue
@@ -446,13 +466,20 @@ def scan_build_products(project, config, prefix, days):
         if not no_symlink_chain(project, relative):
             skipped.append((relative, "路径含符号链接"))
             continue
-        protected = unignored_sample(project, relative)
+        valid_relatives.append(relative)
+    if not valid_relatives:
+        return items, skipped
+    protected_map = unignored_samples_batch(project, valid_relatives)
+    ignored_map = ignored_set(project, valid_relatives)
+    for relative in valid_relatives:
+        protected = protected_map.get(relative)
         if protected is not None:
             skipped.append((relative, f"含受保护或未忽略文件（如 {protected}），拒绝清理"))
             continue
-        if not is_ignored(project, relative):
+        if relative not in ignored_map:
             skipped.append((relative, "未被 git 忽略"))
             continue
+        target = project / relative
         total_size, newest_mtime, file_count = dir_stats(target)
         if file_count == 0:
             continue
@@ -515,9 +542,9 @@ def running_process_warning(categories):
             try:
                 result = subprocess.run(
                     ["/usr/bin/pgrep", "-fl", pattern],
-                    capture_output=True, text=True,
+                    capture_output=True, text=True, timeout=5,
                 )
-            except OSError:
+            except (OSError, subprocess.SubprocessError):
                 continue
             if result.returncode != 0:
                 continue
@@ -736,6 +763,8 @@ def main():
                         help="排除指定类目，逗号分隔：" + ",".join(CATEGORY_DAYS))
     parser.add_argument("--list-categories", action="store_true", help="列出类目与默认保留天数")
     parser.add_argument("--no-explain", action="store_true", help="不打印各类目说明")
+    parser.add_argument("--include-build-caches", action="store_true",
+                        help="一并扫描构建中间态与 hvigor 缓存（默认仅扫零构建影响类目，保护构建速度）")
     parser.add_argument("--include-mapping", action="store_true",
                         help="回归批次连同 mapping 映射文件一起清理（不可再生，默认保留）")
     parser.add_argument("--keep-mapping", action="store_true", help=argparse.SUPPRESS)
@@ -774,8 +803,11 @@ def main():
         unknown = excluded - set(CATEGORY_DAYS)
         if unknown:
             parser.error(f"未知类目：{', '.join(sorted(unknown))}")
-        only = set(CATEGORY_DAYS) - excluded
+        base = set(CATEGORY_DAYS) if args.include_build_caches else set(SAFE_DEFAULT_CATEGORIES)
+        only = base - excluded
         print(f"已排除：{', '.join(sorted(excluded))}")
+    elif not args.include_build_caches:
+        only = set(SAFE_DEFAULT_CATEGORIES)
 
     config_path, config = load_config()
     if config_path is None:

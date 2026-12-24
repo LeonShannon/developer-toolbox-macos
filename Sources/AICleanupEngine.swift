@@ -493,13 +493,13 @@ enum AICleanupEngine {
         return repos
     }
 
-    private static func scanWorktrees(configURL: URL, ctx: ProcessRunner.NativeTaskContext) -> [WorktreeInfo] {
+    static func scanWorktrees(configURL: URL, ctx: ProcessRunner.NativeTaskContext? = nil, isCancelled: @escaping () -> Bool = { false }) -> [WorktreeInfo] {
         let gitURL = URL(fileURLWithPath: "/usr/bin/git")
         let repos = discoverConfiguredGitRepos(configURL: configURL)
         var all: [WorktreeInfo] = []
 
         for (repoName, repoRoot) in repos {
-            if ctx.isCancelled { break }
+            if ctx?.isCancelled == true || isCancelled() { break }
             let listRes = Shell.run(gitURL, ["-C", repoRoot.path, "worktree", "list", "--porcelain"], timeout: 10.0, cancelContext: ctx)
             guard listRes.status == 0 else { continue }
 
@@ -540,7 +540,7 @@ enum AICleanupEngine {
             let allPaths = entries.map { URL(fileURLWithPath: $0.path).standardizedFileURL.path }
 
             for item in linkedEntries {
-                if ctx.isCancelled { break }
+                if ctx?.isCancelled == true || isCancelled() { break }
                 let wtURL = URL(fileURLWithPath: item.path, isDirectory: true).standardizedFileURL
                 guard CleanupEngine.isRealDirectory(wtURL) else { continue }
 
@@ -595,7 +595,7 @@ enum AICleanupEngine {
                     locks.append("无法校验 Git 状态")
                 }
 
-                let size = CleanupEngine.diskUsageBytes(at: wtURL.path, isCancelled: { ctx.isCancelled })
+                let size = CleanupEngine.diskUsageBytes(at: wtURL.path, isCancelled: { ctx?.isCancelled == true || isCancelled() })
                 var st = stat()
                 let idleDays: Int
                 if lstat(wtURL.path, &st) == 0 {
@@ -813,7 +813,7 @@ enum AICleanupEngine {
         return result
     }
 
-    private static func scanOtherLocalModels(home: URL = Paths.home, isCancelled: () -> Bool) -> [ModelEntry] {
+    static func scanOtherLocalModels(home: URL = Paths.home, isCancelled: () -> Bool) -> [ModelEntry] {
         var entries: [ModelEntry] = []
         let fm = FileManager.default
 
@@ -1138,7 +1138,7 @@ enum AICleanupEngine {
     }
 
     /// 将路径移入废纸篓批次目录，同卷走原子 `rename`，跨卷（EXDEV）回退 `FileManager.moveItem`。
-    private static func movePathToTrashDestination(from source: URL, to destination: URL) -> Bool {
+    static func movePathToTrashDestination(from source: URL, to destination: URL) -> Bool {
         if rename(source.path, destination.path) == 0 {
             return true
         }

@@ -22,7 +22,13 @@ import tempfile
 import time
 from pathlib import Path
 
-ANDROID_CACHE_ROOTS = (".kotlin/errors", ".gradle/configuration-cache")
+ANDROID_LOG_ROOTS = (
+    ".kotlin/errors",
+    "build/reports/configuration-cache",
+    "build/reports/problems",
+    "build/reports/profile",
+)
+ANDROID_CONFIG_CACHE_ROOTS = (".gradle/configuration-cache",)
 DEFAULT_PROJECT_DAYS = 21
 HARMONY_CACHE_ROOTS = (".hvigor/cache", ".hvigor/project_caches")
 
@@ -59,12 +65,18 @@ def configured_projects(path, mode, selected=None):
             raise ValueError(f"{name}Project 必须指向具体项目的绝对路径。")
 
         if mode == "Cache":
-            if selected == "Android":
+            if selected in ("Android", "AndroidLogs"):
                 if name == "Harmony":
                     continue
-                if name == "Extra" and not any(safe_is_dir(project / r) for r in ANDROID_CACHE_ROOTS):
+                if name == "Extra" and not any(safe_is_dir(project / r) for r in ANDROID_LOG_ROOTS):
                     continue
-                roots = list(ANDROID_CACHE_ROOTS)
+                roots = list(ANDROID_LOG_ROOTS)
+            elif selected == "AndroidConfig":
+                if name == "Harmony":
+                    continue
+                if name == "Extra" and not any(safe_is_dir(project / r) for r in ANDROID_CONFIG_CACHE_ROOTS):
+                    continue
+                roots = list(ANDROID_CONFIG_CACHE_ROOTS)
             elif selected == "Harmony":
                 if name == "Android":
                     continue
@@ -73,11 +85,11 @@ def configured_projects(path, mode, selected=None):
                 roots = list(HARMONY_CACHE_ROOTS)
             else:
                 if name == "Android":
-                    roots = list(ANDROID_CACHE_ROOTS)
+                    roots = list(ANDROID_LOG_ROOTS)
                 elif name == "Harmony":
                     roots = list(HARMONY_CACHE_ROOTS)
                 else:
-                    roots = [r for r in (*ANDROID_CACHE_ROOTS, *HARMONY_CACHE_ROOTS) if safe_is_dir(project / r)]
+                    roots = [r for r in (*ANDROID_LOG_ROOTS, *HARMONY_CACHE_ROOTS) if safe_is_dir(project / r)]
         else:
             if selected and name != selected:
                 continue
@@ -124,7 +136,7 @@ def agent_caches(scope):
 def unignored_samples_by_root(project, roots):
     """反向检查 Git 跟踪或未忽略文件：正常全忽略目录返回空，避免把数万个忽略文件全量读入内存。"""
     root = subprocess.check_output(
-        ["git", "-C", str(project), "rev-parse", "--show-toplevel"], text=True
+        ["git", "-C", str(project), "rev-parse", "--show-toplevel"], text=True, timeout=10
     ).rstrip("\n")
     if Path(root).resolve() != project.resolve():
         raise ValueError(f"项目路径必须是 Git 工作树根目录：{project}")
@@ -132,7 +144,7 @@ def unignored_samples_by_root(project, roots):
     for flags in (("--cached",), ("--others", "--exclude-standard")):
         names = subprocess.check_output([
             "git", "-C", str(project), "ls-files", "-z", *flags, "--", *roots,
-        ])
+        ], timeout=15)
         for raw_name in names.split(b"\0"):
             if not raw_name:
                 continue
@@ -195,14 +207,17 @@ def running_process_warning(scope):
     patterns = {
         "codex": ("Codex", "Codex"),
         "opencode": ("opencode", "OpenCode"),
-        "android": ("GradleDaemon", "Gradle 守护进程"),
+        "android-config": ("GradleDaemon", "Gradle 守护进程"),
         "harmony": ("hvigor", "Hvigor 构建进程"),
     }
     target = patterns.get(scope)
     if not target:
         return None
     pattern, label = target
-    result = subprocess.run(["/usr/bin/pgrep", "-f", pattern], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        result = subprocess.run(["/usr/bin/pgrep", "-f", pattern], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
     if result.returncode == 0:
         return f"检测到 {label} 正在运行，建议先退出后再清理。"
     return None
@@ -258,10 +273,9 @@ def preview_history(projects):
 
 def preview_all_caches(config, project_days):
     sections = [
-        ("Codex", agent_caches("codex"), False),
-        ("OpenCode", agent_caches("opencode"), False),
-        ("Android 项目", configured_projects(config, "Cache", "Android"), True),
-        ("鸿蒙项目", configured_projects(config, "Cache", "Harmony"), True),
+        ("Codex 渲染缓存", agent_caches("codex"), False),
+        ("OpenCode 缓存", agent_caches("opencode"), False),
+        ("Android 编译错误与报告", configured_projects(config, "Cache", "AndroidLogs"), True),
     ]
     grand_total = 0
     grand_groups = 0
@@ -276,7 +290,7 @@ def preview_all_caches(config, project_days):
             if not safe_is_dir(project):
                 continue
             try:
-                candidates, skipped = cache_candidates(project, roots, project_days if require_git else 0, require_git, snapshot=False)
+                candidates, skipped = cache_candidates(project, roots, 0, require_git, snapshot=False)
             except (OSError, subprocess.CalledProcessError) as error:
                 details.append(f"  无法扫描 {name}：{error}")
                 continue
@@ -297,8 +311,8 @@ def preview_all_caches(config, project_days):
                 print(line)
         grand_total += section_bytes
         grand_groups += section_groups
-    print(f"\n日常清理合计：{grand_groups} 组，预计可释放约 {format_size(grand_total)}。")
-    print("Gradle 全局构建缓存单独预览，仅在磁盘紧张时手动清理。")
+    print(f"\n日常安全清理合计：{grand_groups} 组，预计可释放约 {format_size(grand_total)}。")
+    print("构建速度保护：.gradle/configuration-cache、.hvigor/cache 及 Gradle 全局构建缓存已隔离，仅在磁盘告急时单独手动清理。")
 
 
 def main():
@@ -307,7 +321,7 @@ def main():
     mode.add_argument("--preview", action="store_true", help="只预览，无交互")
     mode.add_argument("--confirm-stdin", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--history", action="store_true", help="查看安装包、符号表和发布回归批次")
-    parser.add_argument("--cache", choices=("all", "codex", "opencode", "android", "harmony"))
+    parser.add_argument("--cache", choices=("all", "codex", "opencode", "android", "android-logs", "android-config", "harmony"))
     parser.add_argument("--days", type=int, default=None, help="仅清理超过指定天数未修改的目录（0 表示不限时间）")
     args = parser.parse_args(sys.argv[2:])
     if args.history and args.cache:
@@ -322,7 +336,12 @@ def main():
         preview_all_caches(config, project_days)
         return
 
-    project_cache = {"android": "Android", "harmony": "Harmony"}.get(args.cache)
+    project_cache = {
+        "android": "AndroidLogs",
+        "android-logs": "AndroidLogs",
+        "android-config": "AndroidConfig",
+        "harmony": "Harmony",
+    }.get(args.cache)
     agent_cache = args.cache and not project_cache
     if agent_cache:
         projects = agent_caches(args.cache)
@@ -340,7 +359,7 @@ def main():
         preview_history(projects)
         return
 
-    days = 0 if agent_cache else project_days
+    days = 0 if (args.cache and args.days is None) else project_days
     plan = {}
     total_bytes = 0
     total_skipped_bytes = 0
@@ -351,7 +370,7 @@ def main():
             continue
         try:
             candidates, skipped = cache_candidates(project, roots, days, not agent_cache)
-        except (OSError, subprocess.CalledProcessError) as error:
+        except (OSError, subprocess.SubprocessError) as error:
             print(f"无法扫描 {name}：{error}")
             continue
         print(f"{name}：{len(candidates)} 组" + (f" · {project}" if args.cache else ""))
@@ -423,6 +442,6 @@ def main():
 
 try:
     main()
-except (OSError, ValueError, subprocess.CalledProcessError) as error:
+except (OSError, ValueError, subprocess.SubprocessError) as error:
     raise SystemExit(f"清理停止：{error}")
 PY
