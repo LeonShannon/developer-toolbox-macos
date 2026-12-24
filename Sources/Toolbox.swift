@@ -97,6 +97,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     // MARK: - 生命周期
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AppLog.write("applicationDidFinishLaunching: version=\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0") bundle=\(Bundle.main.bundleURL.path)", category: .app)
         NSApp.appearance = AppTheme.effective.nsAppearance
         installMenu()
         if let button = statusItem.button {
@@ -120,6 +121,9 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
 
         runner.onProcessFinished = { [weak self] success in
             self?.healthController.notifyBuildFinished()
+            if let self, self.currentPage == .cleanup, !CommandLine.arguments.contains("--check") {
+                self.rebuildPage(.cleanup)
+            }
             guard let self, let context = self.activeBuildContext else { return }
             self.activeBuildContext = nil
             let finishedAt = Date()
@@ -200,6 +204,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     func applicationDidBecomeActive(_ notification: Notification) { updateLoginControls() }
 
     func applicationWillTerminate(_ notification: Notification) {
+        AppLog.write("applicationWillTerminate", category: .app)
         if let observer = accessibilityObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
             accessibilityObserver = nil
@@ -846,6 +851,9 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             syncHealthSettingsUI()
         }
         if page == .health { healthController.refreshUI() }
+        if page == .cleanup && changedPage && !runner.isRunning && !CommandLine.arguments.contains("--check") && !CommandLine.arguments.contains("--snapshot") {
+            rebuildPage(.cleanup)
+        }
         if page == .wireless && !CommandLine.arguments.contains("--check") && !CommandLine.arguments.contains("--snapshot") {
             wirelessController.scanWirelessDevices()
         }
@@ -925,29 +933,10 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         case .health:
             stack.addFullWidth(healthController.makeContentView())
         case .cleanup:
-            stack.addFullWidth(makeBuildHistoryCard())
+            stack.addFullWidth(makeDailySafeCleanupCard())
+            stack.addFullWidth(makeAISpaceCleanupCard())
             stack.addFullWidth(makeCleanupCard())
-            stack.addFullWidth(makeSpaceCleanupCard())
-        case .cacheCleanup:
-            stack.addFullWidth(makeAllCachePreviewCard())
-            let sources = Card(spacing: 9)
-            let items: [(String, String)] = [
-                ("codex", "Codex"),
-                ("opencode", "OpenCode"),
-                ("android", L("Android 编译错误日志", "Android Compile Error Logs")),
-                ("harmony", L("鸿蒙项目", "HarmonyOS Project Caches")),
-                ("gradle", L("Gradle 全局构建缓存（磁盘紧张时）", "Gradle Global Build Cache (Low Disk)")),
-            ]
-            for (scope, title) in items {
-                if scope == "harmony", !ModuleVisibility.showHarmony { continue }
-                if !sources.arrangedSubviews.isEmpty { sources.addFullWidth(UI.separator()) }
-                let gradle = scope == "gradle"
-                let buttons = cleanupActions(tool: gradle ? .gradleCleanup : .cleanup, name: L("清理" + title, "Clean " + title)) {
-                    gradle ? [] : ["--cache", scope]
-                }
-                sources.addFullWidth(UI.hstack([UI.label(title, size: 13, weight: .medium), UI.spacer(), buttons]))
-            }
-            stack.addFullWidth(sources)
+            stack.addFullWidth(makeColdBuildCacheCard())
         case .upload:
             stack.addFullWidth(makeUploadCard())
         case .settings:
@@ -1091,59 +1080,159 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     }
 
 
-    private func makeBuildHistoryCard() -> Card {
-        let card = Card()
+    private func makeDailySafeCleanupCard() -> Card {
+        let card = Card(spacing: 9)
+        let safeItems = CleanupEngine.availableDailySafeItems()
         let heading = UI.cardHeader(
-            symbol: "archivebox", title: L("历史构建产物", "Build History"),
-            detail: L("查看已配置项目的安装包、符号表和验收批次", "Inspect disk usage of APKs, bundles, and mapping directories")
+            symbol: "checkmark.shield.fill",
+            title: L("日常安全清理（零构建影响）", "Daily Safe Cleanup (Zero Build Impact)"),
+            detail: L("已自动检测本机存在的零构建影响项（未安装或已清空的工具自动隐藏）。", "Auto-detects installed zero-build-impact caches on this Mac; absent or empty items stay hidden.")
         )
-        let preview = ActionButton(L("盘点历史构建", "Scan History"), symbol: "eye") { [weak self] in
+        let refreshBtn = ActionButton(L("重新检测", "Rescan"), symbol: "arrow.clockwise", style: .icon) { [weak self] in
+            self?.rebuildPage(.cleanup)
+        }
+        refreshBtn.toolTip = L("重新检测本机可清理项", "Rescan available safe cleanup items")
+        let historyBtn = ActionButton(L("盘点历史产物", "Scan History"), symbol: "archivebox") { [weak self] in
             self?.run(.cleanup, ["--history"])
         }
-        card.addFullWidth(UI.hstack([heading, UI.spacer(), preview], spacing: 10))
+        let previewAll = ActionButton(L("一键预览安全项", "Preview All Safe"), symbol: "eye", style: .prominent) { [weak self] in
+            self?.run(.cleanup, ["--preview", "--cache", "all"], name: L("预览日常安全清理", "Daily Safe Cleanup Preview"))
+        }
+        previewAll.isEnabled = !safeItems.isEmpty
+        card.addFullWidth(UI.hstack([heading, UI.spacer(), refreshBtn, historyBtn, previewAll], spacing: 8))
+
+        if safeItems.isEmpty {
+            card.addFullWidth(UI.separator())
+            card.addFullWidth(UI.note(L("当前本机未检测到待清理的日常安全缓存项，点击右上角刷新可重新检测。", "No daily safe caches detected on this Mac. Click Rescan to check again.")))
+        } else {
+            for item in safeItems {
+                card.addFullWidth(UI.separator())
+                let buttons = cleanupActions(tool: item.tool, name: item.actionName) { item.arguments }
+                card.addFullWidth(UI.hstack([
+                    UI.vstack([
+                        UI.label(item.title, size: 13, weight: .medium),
+                        UI.note(item.note, size: 11),
+                    ], spacing: 2),
+                    UI.spacer(),
+                    buttons,
+                ]))
+            }
+        }
         return card
     }
 
-    private func makeAllCachePreviewCard() -> Card {
-        let card = Card()
-        let heading = UI.cardHeader(
-            symbol: "magnifyingglass.circle.fill", title: L("日常清理预览", "Daily Cleanup Preview"),
-            detail: L("项目缓存按整组最近修改时间筛选，默认保留最近 21 天。Gradle 全局缓存单独预览。", "Project caches retain the last 21 days by default. Gradle global cache is previewed separately.")
-        )
-        let previewAll = ActionButton(L("预览日常清理", "Preview Daily Cleanup"), symbol: "eye", style: .prominent) { [weak self] in
-            self?.run(.cleanup, ["--preview", "--cache", "all"], name: L("预览日常清理", "Daily Cleanup Preview"))
+    private func makeAISpaceCleanupCard() -> Card {
+        let card = Card(spacing: 9)
+        card.addFullWidth(UI.cardHeader(
+            symbol: "sparkles",
+            title: L("AI 空间专项清理（独立隔离 · 移入废纸篓）", "AI Workspace Cleanup (Isolated · Move to Trash)"),
+            detail: L("覆盖 AI CLI 历史会话、Agent Git Worktree、本地大模型台账与 Skills 体检；绝不触碰凭据、配置与云盘目录。", "Covers AI CLI session logs, agent git worktrees, local LLM model ledgers, and skills health checks; never touches credentials, configs, or cloud sync folders.")
+        ))
+
+        // 1. AI 历史会话清理（24h 活跃保护）
+        card.addFullWidth(UI.separator())
+        let sessionPicker = MagneticSegmentedControl(labels: [L("超过 7 天", "> 7 Days"), L("超过 30 天", "> 30 Days"), L("超过 90 天", "> 90 Days")], selected: 1)
+        sessionPicker.selectedSegmentBezelColor = UI.workbenchAccent
+        sessionPicker.setAccessibilityLabel(L("AI 会话保留阈值", "AI Session Retention"))
+        let sessionActions = cleanupActions(tool: .cleanup, name: L("清理 AI 历史会话", "Clean AI Session History")) {
+            ["--ai", "sessions", "--days", String([7, 30, 90][max(0, min(sessionPicker.selectedSegment, 2))])]
         }
-        card.addFullWidth(UI.hstack([heading, UI.spacer(), previewAll], spacing: 10))
-        card.addFullWidth(UI.note(L("点击下方任意「开始清理」后，需在输出框核对目录并向右滑动滑块确认才会移至废纸篓。", "After clicking Clean below, review listed paths and slide to confirm moving items to Trash.")))
+        card.addFullWidth(UI.vstack([
+            UI.label(L("AI 历史会话（Claude Code / Codex / OpenCode）", "AI Session History (Claude Code / Codex / OpenCode)"), size: 13, weight: .medium),
+            UI.note(L("强制保护 24 小时内活跃会话，仅移入废纸篓；不碰配置、Memory 与 Skills", "Hard 24h active protection; moves to Trash only; keeps settings, memory & skills"), size: 11),
+        ], spacing: 2))
+        card.addFullWidth(UI.hstack([UI.note(L("保留阈值", "Retention")), sessionPicker, UI.spacer(), sessionActions], spacing: 8))
+
+        // 2. Agent Git Worktree 清理
+        card.addFullWidth(UI.separator())
+        let worktreeActions = cleanupActions(tool: .cleanup, name: L("清理 Agent Worktree", "Clean Agent Worktrees")) {
+            ["--ai", "worktrees"]
+        }
+        card.addFullWidth(UI.hstack([
+            UI.vstack([
+                UI.label(L("Agent Git Worktree", "Agent Git Worktrees"), size: 13, weight: .medium),
+                UI.note(L("自动锁定在用、含未提交改动、子模块或异常状态的 Worktree；分支留在主仓库", "Locks active, dirty, submodule, or mid-rebase worktrees; keeps branches in main repo"), size: 11),
+            ], spacing: 2),
+            UI.spacer(),
+            worktreeActions,
+        ], spacing: 8))
+
+        // 3. 本地大模型台账 & Ollama 孤儿 Blob 回收
+        card.addFullWidth(UI.separator())
+        let modelActions = cleanupActions(tool: .cleanup, name: L("本地大模型台账与 Ollama 孤儿回收", "Local LLM Ledger & Ollama Orphan Blobs")) {
+            ["--ai", "models"]
+        }
+        card.addFullWidth(UI.hstack([
+            UI.vstack([
+                UI.label(L("本地大模型台账（Ollama / HF / LM Studio / ComfyUI）", "Local LLM Ledger (Ollama / HF / LM Studio / ComfyUI)"), size: 13, weight: .medium),
+                UI.note(L("默认只读盘点模型占用；「开始清理」仅按引用计数回收零引用 Ollama 孤儿 Blob", "Read-only model inventory; Clean only reclaims zero-reference Ollama orphan blobs"), size: 11),
+            ], spacing: 2),
+            UI.spacer(),
+            modelActions,
+        ], spacing: 8))
+
+        // 4. AI Skills 目录只读体检
+        card.addFullWidth(UI.separator())
+        let skillsAuditBtn = ActionButton(L("只读体检", "Audit Only"), symbol: "stethoscope") { [weak self] in
+            self?.run(.cleanup, ["--ai", "skills"], name: L("AI Skills 目录体检", "AI Skills Health Check"))
+        }
+        card.addFullWidth(UI.hstack([
+            UI.vstack([
+                UI.label(L("AI Skills 目录体检", "AI Skills Directory Audit"), size: 13, weight: .medium),
+                UI.note(L("汇总 ~/.agents、Claude、Codex、Gemini、OpenCode、Cursor 技能，标出失效软链与分叉副本", "Audits ~/.agents, Claude, Codex, Gemini, OpenCode & Cursor skills for broken links & diverged copies"), size: 11),
+            ], spacing: 2),
+            UI.spacer(),
+            skillsAuditBtn,
+        ], spacing: 8))
+
         return card
     }
 
     private func makeCleanupCard() -> Card {
         let card = Card()
-        let picker = MagneticSegmentedControl(labels: [L("全部", "All"), L("超过 7 天", "> 7 Days"), L("超过 21 天", "> 21 Days")], selected: 2)
+        let picker = MagneticSegmentedControl(labels: [L("全部（冷构建）", "All (Cold)"), L("超过 7 天", "> 7 Days"), L("超过 21 天", "> 21 Days")], selected: 2)
         picker.selectedSegmentBezelColor = UI.workbenchAccent
         picker.setAccessibilityLabel("清理时间范围")
-        card.addFullWidth(UI.cardHeader(symbol: "trash", title: L("项目构建目录", "Project Build Directories"), detail: L("按时间范围预览可清理的构建目录。", "Preview reclaimable build directories filtered by age.")))
+        card.addFullWidth(UI.cardHeader(
+            symbol: "trash",
+            title: L("过期项目构建中间态", "Stale Build Intermediates"),
+            detail: L("默认只清理超过 21 天未修改的不活跃模块中间态，保护当前活跃项目的增量编译与 KSP 缓存。", "Defaults to > 21 days so active incremental compilation and KSP caches stay warm.")
+        ))
         let actions = cleanupActions(tool: .cleanup, name: nil) {
             ["--days", String([0, 7, 21][max(0, min(picker.selectedSegment, 2))])]
         }
-        card.addFullWidth(UI.hstack([UI.note("时间范围"), picker, UI.spacer(), actions]))
-        card.addFullWidth(UI.note(L("开始清理后，在下方核对目录并向右滑动滑块确认。", "After clicking Clean, review listed paths below and slide to confirm.")))
+        card.addFullWidth(UI.hstack([UI.note(L("保留阈值", "Retention")), picker, UI.spacer(), actions]))
         return card
     }
 
-    private func makeSpaceCleanupCard() -> Card {
-        let card = Card()
-        let heading = UI.cardHeader(
-            symbol: "sparkles",
-            title: L("项目空间深度清理", "Deep Workspace Cleanup"),
-            detail: L("清理遥测队列、spec 产物、回归批次（默认保留 mapping）、构建中间态与 hvigor 缓存，预览时逐类列出影响。", "Clean telemetry queues, spec outputs, regression batches (keeping mappings), build intermediates, and hvigor caches with per-category impact notes.")
-        )
-        let actions = cleanupActions(tool: .spaceCleanup, name: L("项目空间深度清理", "Deep Workspace Cleanup")) {
-            []
+    private func makeColdBuildCacheCard() -> Card {
+        let card = Card(spacing: 9)
+        card.addFullWidth(UI.cardHeader(
+            symbol: "exclamationmark.triangle.fill",
+            title: L("冷构建级缓存（磁盘告急时单独处理）", "Cold-Build Caches (Low Disk Only)"),
+            detail: L("以下缓存已从日常清理中隔离；清理后不影响源码与安装包，但下次编译会明显变慢。", "Isolated from daily cleanup; safe for source code, but the next build will be a cold build.")
+        ))
+        let coldItems: [(scope: String, title: String, note: String, isGradle: Bool)] = [
+            ("android-config", L("Android 配置缓存", "Android Configuration Cache"), L(".gradle/configuration-cache，清理后下次重新配置任务", ".gradle/configuration-cache; triggers full config on next build"), false),
+            ("harmony", L("鸿蒙项目构建缓存", "HarmonyOS Project Caches"), L(".hvigor/cache 与 project_caches（保留工具链），下次冷构建", ".hvigor/cache & project_caches; triggers cold build"), false),
+            ("gradle", L("Gradle 全局构建缓存", "Gradle Global Build Cache"), L("~/.gradle/caches/build-cache-1（不影响已下载依赖库）", "~/.gradle/caches/build-cache-1 (keeps downloaded jars/poms)"), true),
+        ]
+        for item in coldItems {
+            if item.scope == "harmony", !ModuleVisibility.showHarmony { continue }
+            card.addFullWidth(UI.separator())
+            let buttons = cleanupActions(tool: item.isGradle ? .gradleCleanup : .cleanup, name: L("清理" + item.title, "Clean " + item.title)) {
+                item.isGradle ? [] : ["--cache", item.scope]
+            }
+            card.addFullWidth(UI.hstack([
+                UI.vstack([
+                    UI.label(item.title, size: 13, weight: .medium),
+                    UI.note(item.note, size: 11),
+                ], spacing: 2),
+                UI.spacer(),
+                buttons,
+            ]))
         }
-        card.addFullWidth(UI.hstack([heading, UI.spacer(), actions], spacing: 10))
-        card.addFullWidth(UI.note(L("仅清理 Git 忽略项并移入废纸篓，清空前可用 --restore latest --apply 一键还原。", "Only Git-ignored items are moved to Trash and can be restored before emptying Trash.")))
+        card.addFullWidth(UI.note(L("所有「开始清理」均需在下方输出框核对目录并向右滑动确认，才会移至废纸篓。", "All Clean actions require reviewing paths below and sliding to confirm moving to Trash.")))
         return card
     }
 
@@ -1582,12 +1671,18 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         screenshotButton?.setRefreshing(true)
         updateScreenshotButton()
         let args = [device.platform.rawValue, device.serial]
+        AppLog.write("screenshot start: platform=\(device.platform.rawValue) serial=\(device.serial) label=\(device.label)", category: .screenshot)
         DispatchQueue.global(qos: .userInitiated).async {
             let (status, output) = Shell.run(url, args)
             let detailLine = output
                 .split(whereSeparator: \.isNewline)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .last(where: { !$0.isEmpty })
+            AppLog.write(
+                "screenshot finish: status=\(status) detail=\(AppLog.compactOutput(output, maxLength: 300))",
+                level: status == 0 ? .info : .error,
+                category: .screenshot
+            )
             DispatchQueue.main.async {
                 self.isCapturingScreenshot = false
                 self.screenshotButton?.setRefreshing(false)
@@ -1659,17 +1754,23 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
     private func makeSettingsInfoCard() -> Card {
         let card = Card()
         card.addFullWidth(UI.cardHeader(symbol: "folder.badge.gearshape",
-                                        title: "脚本目录与版本", detail: "工具箱直接调用同级目录下的 .command 脚本。"))
+                                        title: "脚本目录与版本", detail: "工具箱直接调用同级目录下的 .command 脚本，运行日志统一保存在 logs 目录。"))
         let pathLabel = UI.label(scriptsDirectory.path, size: 12, color: .secondaryLabelColor)
         pathLabel.toolTip = scriptsDirectory.path
         pathLabel.isSelectable = true
         pathLabel.lineBreakMode = .byTruncatingMiddle
         pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let openLogs = ActionButton(L("打开日志目录", "Open Logs"), symbol: "doc.text.magnifyingglass") {
+            let dir = AppLog.logsDirectoryURL
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(dir)
+        }
+        openLogs.toolTip = AppLog.displayPath(for: AppLog.logsDirectoryURL)
         let reveal = ActionButton("在 Finder 中打开", symbol: "folder") { [weak self] in
             guard let dir = self?.scriptsDirectory else { return }
             NSWorkspace.shared.open(dir)
         }
-        card.addFullWidth(UI.hstack([pathLabel, UI.spacer(), reveal], spacing: 8))
+        card.addFullWidth(UI.hstack([pathLabel, UI.spacer(), openLogs, reveal], spacing: 8))
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
         card.addFullWidth(UI.note("版本 \(version) · Bundle ID: \(Bundle.main.bundleIdentifier ?? "local.foru.toolbox")"))
         return card
@@ -1842,7 +1943,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         ) { [weak self] isOn in
             ModuleVisibility.showHarmony = isOn
             self?.rebuildPage(.build)
-            self?.rebuildPage(.cacheCleanup)
+            self?.rebuildPage(.cleanup)
             self?.wirelessController.refreshPlatformVisibility()
             ToastCenter.shared.show(
                 isOn ? L("已显示鸿蒙模块", "HarmonyOS tools shown") : L("已隐藏鸿蒙模块", "HarmonyOS tools hidden"),
@@ -1873,7 +1974,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         let minuteLabels = BuildReaper.debugMinuteOptions.map { L("\($0) 分钟", "\($0)m") }
         let minutesPicker = MagneticSegmentedControl(
             labels: minuteLabels,
-            selected: BuildReaper.debugMinuteOptions.firstIndex(of: BuildReaper.debugIdleMinutes) ?? 1
+            selected: BuildReaper.debugMinuteOptions.firstIndex(of: BuildReaper.debugIdleMinutes) ?? 2
         ) { index in
             guard BuildReaper.debugMinuteOptions.indices.contains(index) else { return }
             BuildReaper.debugIdleMinutes = BuildReaper.debugMinuteOptions[index]
@@ -2046,7 +2147,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
 
     private func run(_ tool: Tool, _ arguments: [String], name: String? = nil) {
         let displayName = name ?? tool.displayName(arguments: arguments)
-        if tool == .cleanup || tool == .gradleCleanup {
+        if tool == .cleanup || tool == .gradleCleanup || tool == .spaceCleanup {
             if !runner.isRunning { activeBuildContext = nil }
             CleanupEngine.run(tool: tool, arguments: arguments, name: displayName, runner: runner)
             return
@@ -2484,7 +2585,13 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
               WirelessManager.harmonyTargetState(for: "192.168.1.108:37421", in: "192.168.1.108:37421\tTCP\tUnauthorized\tlocalhost\n") == "Unauthorized",
               WirelessManager.harmonyTargetState(for: "192.168.1.108:5555", in: "192.168.1.108:5555\tTCP\tConnected\tlocalhost\n") == "Connected",
               Device(platform: .android, serial: "192.168.1.105:5555", label: "Pixel").isWireless,
-              !Device(platform: .android, serial: "USB123", label: "Pixel").isWireless else {
+              !Device(platform: .android, serial: "USB123", label: "Pixel").isWireless,
+              WirelessManager.splitHostPort("192.168.1.13:5555")?.port == 5555,
+              WirelessManager.splitHostPort("192.168.1.13") == nil,
+              WirelessManager.isLocalNetworkBlockError("failed to connect to '192.168.1.13:5555': No route to host"),
+              !WirelessManager.isLocalNetworkBlockError("Connection refused"),
+              WirelessLog.runUnitSelfTest(),
+              AppLog.runUnitSelfTest() else {
             print("无线设备解析自检失败")
             exit(1)
         }
