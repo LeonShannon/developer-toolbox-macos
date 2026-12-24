@@ -158,10 +158,9 @@ final class BuildReaper {
         let gradlew = projectURL.appendingPathComponent("gradlew")
         guard FileManager.default.isExecutableFile(atPath: gradlew.path) else { return .nothingToDo }
 
-        // O(1) 轻量预检：若当前没有存活的 GradleDaemon 进程，直接跳过，避免无谓启动 JVM 运行 --status。
-        let anyDaemon = runProcess(URL(fileURLWithPath: "/usr/bin/pgrep"), ["-f", "org.gradle.launcher.daemon.bootstrap.GradleDaemon"],
-                                   cwd: projectURL, env: nil, timeout: 5)
-        guard anyDaemon.status == 0 else { return .nothingToDo }
+        // 零 fork 原生 Darwin 预检：若当前没有存活的 GradleDaemon 进程，直接跳过，避免无谓启动 JVM 运行 --status。
+        let snapshot = DarwinProcessInspector.captureCommandSnapshot()
+        guard DarwinProcessInspector.hasProcess(in: snapshot, containing: "org.gradle.launcher.daemon.bootstrap.GradleDaemon") else { return .nothingToDo }
 
         var env = ProcessInfo.processInfo.environment
         if env["JAVA_HOME"] == nil || env["JAVA_HOME"]?.isEmpty == true {
@@ -200,15 +199,25 @@ final class BuildReaper {
             return .nothingToDo
         }
 
-        // 若 DevEco Studio 或外部终端正在执行鸿蒙编译，顺延回收避免误中断。
-        let activeBuild = runProcess(URL(fileURLWithPath: "/usr/bin/pgrep"), ["-f", "hvigor.*assemble"],
-                                     cwd: projectURL, env: nil, timeout: 5)
-        if activeBuild.status == 0 {
+        // 单次零 fork 进程快照完成活跃编译与守护进程双重预检，避免连续两次 pgrep 子进程开销。
+        let snapshot = DarwinProcessInspector.captureCommandSnapshot()
+        let hasActiveBuild = snapshot.contains { entry in
+            if let hv = entry.commandLine.range(of: "hvigor") {
+                return entry.commandLine[hv.upperBound...].contains("assemble")
+            }
+            return false
+        }
+        if hasActiveBuild {
             return .busy
         }
-        let anyHvigor = runProcess(URL(fileURLWithPath: "/usr/bin/pgrep"), ["-f", "hvigor.*daemon|hvigorw"],
-                                   cwd: projectURL, env: nil, timeout: 5)
-        if anyHvigor.status != 0 {
+        let hasHvigorDaemon = snapshot.contains { entry in
+            if entry.commandLine.contains("hvigorw") { return true }
+            if let hv = entry.commandLine.range(of: "hvigor") {
+                return entry.commandLine[hv.upperBound...].contains("daemon")
+            }
+            return false
+        }
+        if !hasHvigorDaemon {
             return .nothingToDo
         }
 
