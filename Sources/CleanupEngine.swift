@@ -170,26 +170,26 @@ enum CleanupEngine {
         diskUsageStats(at: rootPath, isCancelled: isCancelled).bytes
     }
 
-    static func diskUsageStats(at rootPath: String, isCancelled: () -> Bool = { false }) -> (bytes: UInt64, fileCount: Int) {
-        var rootStat = stat()
-        guard lstat(rootPath, &rootStat) == 0 else { return (0, 0) }
-        let rootType = rootStat.st_mode & S_IFMT
-        if rootType != S_IFDIR {
-            return (UInt64(max(0, rootStat.st_blocks)) * 512, 1)
-        }
+    private struct DiskUsageDevIno: Hashable {
+        let dev: Int32
+        let ino: UInt64
+    }
 
-        struct DevIno: Hashable {
-            let dev: Int32
-            let ino: UInt64
-        }
+    private struct DiskUsagePartial {
+        var bytes: UInt64 = 0
+        var fileCount: Int = 0
+        var hardLinks: [DiskUsageDevIno: UInt64] = [:]
+    }
 
-        var seenHardLinks = Set<DevIno>()
-        var totalBytes: UInt64 = UInt64(max(0, rootStat.st_blocks)) * 512
-        var fileCount = 0
-        var pending = [rootPath]
-        pending.reserveCapacity(128)
+    private static func scanDiskUsageSubtree(
+        roots: [String],
+        isCancelled: () -> Bool
+    ) -> DiskUsagePartial {
+        var partial = DiskUsagePartial()
+        var pending = roots
+        pending.reserveCapacity(max(64, roots.count * 2))
 
-        let bufferSize = 64 * 1024
+        let bufferSize = 256 * 1024
         let rawBuffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 8)
         defer { rawBuffer.deallocate() }
 
@@ -199,7 +199,7 @@ enum CleanupEngine {
         attrList.fileattr = UInt32(ATTR_FILE_LINKCOUNT) | UInt32(ATTR_FILE_ALLOCSIZE)
 
         while let dirPath = pending.popLast() {
-            if isCancelled() { return (totalBytes, fileCount) }
+            if isCancelled() { return partial }
 
             let fd = open(dirPath, O_RDONLY | O_DIRECTORY)
             if fd >= 0 {
@@ -208,12 +208,10 @@ enum CleanupEngine {
                 while true {
                     if isCancelled() {
                         close(fd)
-                        return (totalBytes, fileCount)
+                        return partial
                     }
                     let count = getattrlistbulk(fd, &attrList, rawBuffer, bufferSize, 0)
-                    if count == 0 {
-                        break
-                    }
+                    if count == 0 { break }
                     if count < 0 {
                         if bulkBatches == 0 { usedBulk = false }
                         break
@@ -266,17 +264,18 @@ enum CleanupEngine {
                                 }
                             }
                         } else if objType == UInt32(VREG.rawValue) {
-                            fileCount += 1
+                            partial.fileCount += 1
+                            let sz = UInt64(max(0, allocSize))
                             if linkCount > 1 {
-                                let key = DevIno(dev: devID, ino: fileID)
-                                if !seenHardLinks.insert(key).inserted {
-                                    cursor = cursor.advanced(by: Int(entryLen))
-                                    continue
+                                let key = DiskUsageDevIno(dev: devID, ino: fileID)
+                                if partial.hardLinks[key] == nil {
+                                    partial.hardLinks[key] = sz
                                 }
+                            } else {
+                                partial.bytes &+= sz
                             }
-                            totalBytes &+= UInt64(max(0, allocSize))
                         } else if objType == UInt32(VLNK.rawValue) {
-                            fileCount += 1
+                            partial.fileCount += 1
                         }
 
                         cursor = cursor.advanced(by: Int(entryLen))
@@ -292,7 +291,7 @@ enum CleanupEngine {
             var iterCount = 0
             while let entryPtr = readdir(dir) {
                 iterCount += 1
-                if (iterCount & 255) == 0 && isCancelled() { return (totalBytes, fileCount) }
+                if (iterCount & 255) == 0 && isCancelled() { return partial }
                 let name = withUnsafePointer(to: entryPtr.pointee.d_name) {
                     $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
                         String(cString: $0)
@@ -304,17 +303,171 @@ enum CleanupEngine {
                 guard lstat(childPath, &st) == 0 else { continue }
                 let ftype = st.st_mode & S_IFMT
                 if ftype == S_IFDIR {
-                    totalBytes &+= UInt64(max(0, st.st_blocks)) * 512
+                    partial.bytes &+= UInt64(max(0, st.st_blocks)) * 512
                     pending.append(childPath)
                 } else {
-                    fileCount += 1
+                    partial.fileCount += 1
+                    let sz = UInt64(max(0, st.st_blocks)) * 512
                     if st.st_nlink > 1 {
-                        let key = DevIno(dev: st.st_dev, ino: UInt64(st.st_ino))
-                        if !seenHardLinks.insert(key).inserted { continue }
+                        let key = DiskUsageDevIno(dev: st.st_dev, ino: UInt64(st.st_ino))
+                        if partial.hardLinks[key] == nil {
+                            partial.hardLinks[key] = sz
+                        }
+                    } else {
+                        partial.bytes &+= sz
                     }
-                    totalBytes &+= UInt64(max(0, st.st_blocks)) * 512
                 }
             }
+        }
+        return partial
+    }
+
+    static func diskUsageStats(at rootPath: String, isCancelled: () -> Bool = { false }) -> (bytes: UInt64, fileCount: Int) {
+        var rootStat = stat()
+        guard lstat(rootPath, &rootStat) == 0 else { return (0, 0) }
+        let rootType = rootStat.st_mode & S_IFMT
+        if rootType != S_IFDIR {
+            return (UInt64(max(0, rootStat.st_blocks)) * 512, 1)
+        }
+
+        var totalBytes: UInt64 = UInt64(max(0, rootStat.st_blocks)) * 512
+        var fileCount = 0
+        var globalHardLinks: [DiskUsageDevIno: UInt64] = [:]
+        var topSubdirs: [String] = []
+
+        // 首层扫描：收集顶层子目录；若子目录 >= 2 则并发多核扇出（每个 worker 独占 256KB buffer，零锁竞争）。
+        let fd = open(rootPath, O_RDONLY | O_DIRECTORY)
+        if fd >= 0 {
+            let bufferSize = 256 * 1024
+            let rawBuffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 8)
+            defer { rawBuffer.deallocate() }
+            var attrList = attrlist()
+            attrList.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+            attrList.commonattr = UInt32(ATTR_CMN_RETURNED_ATTRS) | UInt32(ATTR_CMN_NAME) | UInt32(ATTR_CMN_DEVID) | UInt32(ATTR_CMN_OBJTYPE) | UInt32(ATTR_CMN_FILEID)
+            attrList.fileattr = UInt32(ATTR_FILE_LINKCOUNT) | UInt32(ATTR_FILE_ALLOCSIZE)
+
+            var usedBulk = true
+            var batches = 0
+            while true {
+                if isCancelled() {
+                    close(fd)
+                    return (totalBytes, fileCount)
+                }
+                let count = getattrlistbulk(fd, &attrList, rawBuffer, bufferSize, 0)
+                if count == 0 { break }
+                if count < 0 {
+                    if batches == 0 { usedBulk = false }
+                    break
+                }
+                batches += 1
+                var cursor = rawBuffer
+                for _ in 0..<Int(count) {
+                    let entryLen = cursor.loadUnaligned(as: UInt32.self)
+                    if entryLen == 0 { break }
+                    var field = cursor.advanced(by: MemoryLayout<UInt32>.size)
+                    let returned = field.loadUnaligned(as: attribute_set_t.self)
+                    field = field.advanced(by: MemoryLayout<attribute_set_t>.size)
+
+                    var namePtr: UnsafeMutablePointer<CChar>?
+                    if (returned.commonattr & UInt32(ATTR_CMN_NAME)) != 0 {
+                        let ref = field.loadUnaligned(as: attrreference_t.self)
+                        namePtr = field.advanced(by: Int(ref.attr_dataoffset)).assumingMemoryBound(to: CChar.self)
+                        field = field.advanced(by: MemoryLayout<attrreference_t>.size)
+                    }
+                    var devID: Int32 = 0
+                    if (returned.commonattr & UInt32(ATTR_CMN_DEVID)) != 0 {
+                        devID = field.loadUnaligned(as: dev_t.self)
+                        field = field.advanced(by: MemoryLayout<dev_t>.size)
+                    }
+                    var objType: UInt32 = 0
+                    if (returned.commonattr & UInt32(ATTR_CMN_OBJTYPE)) != 0 {
+                        objType = field.loadUnaligned(as: fsobj_type_t.self)
+                        field = field.advanced(by: MemoryLayout<fsobj_type_t>.size)
+                    }
+                    var fileID: UInt64 = 0
+                    if (returned.commonattr & UInt32(ATTR_CMN_FILEID)) != 0 {
+                        fileID = field.loadUnaligned(as: UInt64.self)
+                        field = field.advanced(by: MemoryLayout<UInt64>.size)
+                    }
+                    var linkCount: UInt32 = 1
+                    if (returned.fileattr & UInt32(ATTR_FILE_LINKCOUNT)) != 0 {
+                        linkCount = field.loadUnaligned(as: UInt32.self)
+                        field = field.advanced(by: MemoryLayout<UInt32>.size)
+                    }
+                    var allocSize: Int64 = 0
+                    if (returned.fileattr & UInt32(ATTR_FILE_ALLOCSIZE)) != 0 {
+                        allocSize = field.loadUnaligned(as: off_t.self)
+                    }
+
+                    if objType == UInt32(VDIR.rawValue) {
+                        if let namePtr {
+                            let name = String(cString: namePtr)
+                            if name != "." && name != ".." {
+                                topSubdirs.append(rootPath + "/" + name)
+                            }
+                        }
+                    } else if objType == UInt32(VREG.rawValue) {
+                        fileCount += 1
+                        let sz = UInt64(max(0, allocSize))
+                        if linkCount > 1 {
+                            let key = DiskUsageDevIno(dev: devID, ino: fileID)
+                            if globalHardLinks[key] == nil { globalHardLinks[key] = sz }
+                        } else {
+                            totalBytes &+= sz
+                        }
+                    } else if objType == UInt32(VLNK.rawValue) {
+                        fileCount += 1
+                    }
+                    cursor = cursor.advanced(by: Int(entryLen))
+                }
+            }
+            close(fd)
+            if !usedBulk {
+                let fallback = scanDiskUsageSubtree(roots: [rootPath], isCancelled: isCancelled)
+                var bytes = totalBytes &+ fallback.bytes
+                for sz in fallback.hardLinks.values { bytes &+= sz }
+                return (bytes, fallback.fileCount)
+            }
+        } else {
+            let fallback = scanDiskUsageSubtree(roots: [rootPath], isCancelled: isCancelled)
+            var bytes = totalBytes &+ fallback.bytes
+            for sz in fallback.hardLinks.values { bytes &+= sz }
+            return (bytes, fallback.fileCount)
+        }
+
+        if topSubdirs.count >= 2 && !isCancelled() {
+            let workerCount = min(topSubdirs.count, max(2, min(8, ProcessInfo.processInfo.activeProcessorCount)))
+            var partials = [DiskUsagePartial](repeating: DiskUsagePartial(), count: workerCount)
+            partials.withUnsafeMutableBufferPointer { buf in
+                let base = buf.baseAddress!
+                DispatchQueue.concurrentPerform(iterations: workerCount) { workerIdx in
+                    var chunk: [String] = []
+                    var i = workerIdx
+                    while i < topSubdirs.count {
+                        chunk.append(topSubdirs[i])
+                        i += workerCount
+                    }
+                    base[workerIdx] = scanDiskUsageSubtree(roots: chunk, isCancelled: isCancelled)
+                }
+            }
+            for p in partials {
+                totalBytes &+= p.bytes
+                fileCount += p.fileCount
+                for (k, sz) in p.hardLinks where globalHardLinks[k] == nil {
+                    globalHardLinks[k] = sz
+                }
+            }
+        } else if !topSubdirs.isEmpty && !isCancelled() {
+            let p = scanDiskUsageSubtree(roots: topSubdirs, isCancelled: isCancelled)
+            totalBytes &+= p.bytes
+            fileCount += p.fileCount
+            for (k, sz) in p.hardLinks where globalHardLinks[k] == nil {
+                globalHardLinks[k] = sz
+            }
+        }
+
+        for sz in globalHardLinks.values {
+            totalBytes &+= sz
         }
         return (totalBytes, fileCount)
     }
@@ -1200,8 +1353,9 @@ enum CleanupEngine {
             "harmony": ("hvigor", "Hvigor 构建进程"),
         ]
         guard let target = map[scope] else { return nil }
-        let result = Shell.run(URL(fileURLWithPath: "/usr/bin/pgrep"), ["-f", target.pattern], timeout: 5.0, cancelContext: ctx)
-        if result.status == 0 {
+        if ctx?.isCancelled == true { return nil }
+        let snapshot = DarwinProcessInspector.captureCommandSnapshot()
+        if DarwinProcessInspector.hasProcess(in: snapshot, containing: target.pattern, caseInsensitive: false) {
             return "检测到 \(target.label) 正在运行，建议先退出后再清理。"
         }
         return nil
