@@ -57,29 +57,44 @@ enum AICleanupEngine {
         return true
     }
 
+    private static let redactionURLRegex = try! NSRegularExpression(pattern: #"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@"#, options: [])
+    private static let redactionBearerRegex = try! NSRegularExpression(pattern: #"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"#, options: [])
+    private static let redactionEnvRegex = try! NSRegularExpression(pattern: #"(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|AUTH)[A-Z0-9_]*)=([^\s"'`]+)"#, options: [])
+    private static let redactionFlagRegex = try! NSRegularExpression(pattern: #"(?i)(--?(?:api[-_]?key|token|secret|password)\s+)([^\s"'`]+)"#, options: [])
+    private static let redactionPrefixRegex = try! NSRegularExpression(pattern: #"\b(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,})\b"#, options: [])
+
+    private static let bearerFastMatcher = FastTextMatcher("bearer")
+    private static let flagFastMatchers: [FastTextMatcher] = [
+        FastTextMatcher("key"), FastTextMatcher("token"), FastTextMatcher("secret"), FastTextMatcher("password"),
+    ]
+
     /// 对进程命令行或日志片段中的密钥、Token 与 URL 账号密码做强制脱敏，防止凭据泄露。
     static func redactSensitiveText(_ raw: String) -> String {
+        guard !raw.isEmpty else { return raw }
         var text = raw
-        let patterns: [(String, String)] = [
-            // URL 内嵌账号密码：https://user:pass@host
-            (#"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@"#, "$1***:***@"),
-            // Bearer Token
-            (#"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"#, "$1***"),
-            // 常见 API Key / Secret / Token 环境变量或参数赋值
-            (#"(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|AUTH)[A-Z0-9_]*)=([^\s"'`]+)"#, "$1=***"),
-            // 命令行 flag 传参：--api-key xxx / --token xxx
-            (#"(?i)(--?(?:api[-_]?key|token|secret|password)\s+)([^\s"'`]+)"#, "$1***"),
-            // 常见 sk- / ghp_ / AIza 前缀密钥
-            (#"\b(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,})\b"#, "***"),
-        ]
-        for (pattern, template) in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
-                let range = NSRange(text.startIndex..<text.endIndex, in: text)
-                text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
-            }
+        if text.contains("://") && text.contains("@") {
+            let range = NSRange(location: 0, length: text.utf16.count)
+            text = redactionURLRegex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "$1***:***@")
+        }
+        if bearerFastMatcher.matches(text) {
+            let range = NSRange(location: 0, length: text.utf16.count)
+            text = redactionBearerRegex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "$1***")
+        }
+        if text.contains("=") {
+            let range = NSRange(location: 0, length: text.utf16.count)
+            text = redactionEnvRegex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "$1=***")
+        }
+        if text.contains("-") && flagFastMatchers.contains(where: { $0.matches(text) }) {
+            let range = NSRange(location: 0, length: text.utf16.count)
+            text = redactionFlagRegex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "$1***")
+        }
+        if text.contains("sk-") || text.contains("ghp_") || text.contains("AIza") {
+            let range = NSRange(location: 0, length: text.utf16.count)
+            text = redactionPrefixRegex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "***")
         }
         return text
     }
+
 
     // MARK: - 本机清理历史与反弹检测（纯本地 JSON，保留 1 年，无遥测）
 
@@ -281,76 +296,196 @@ enum AICleanupEngine {
         isCancelled: () -> Bool = { false }
     ) -> SessionScanResult {
         var result = SessionScanResult()
-        let activeCutoff = now.addingTimeInterval(-activeSessionProtectionSeconds)
-        let retentionCutoff = now.addingTimeInterval(-TimeInterval(max(1, days)) * 86_400)
+        let activeCutoffSec = Int(now.addingTimeInterval(-activeSessionProtectionSeconds).timeIntervalSince1970)
+        let retentionCutoffSec = Int(now.addingTimeInterval(-TimeInterval(max(1, days)) * 86_400).timeIntervalSince1970)
 
-        let fm = FileManager.default
+        let bufferSize = 128 * 1024
+        let rawBuffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 8)
+        defer { rawBuffer.deallocate() }
 
-        func evaluateSessionFile(toolName: String, fileURL: URL, displayLabel: String) {
-            if isCancelled() { return }
-            guard isSafeUserTarget(fileURL, home: home) else { return }
-            var st = stat()
-            guard lstat(fileURL.path, &st) == 0 else { return }
-            let ftype = st.st_mode & S_IFMT
-            guard ftype == S_IFREG || ftype == S_IFDIR else { return }
+        var attrList = attrlist()
+        attrList.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attrList.commonattr = UInt32(ATTR_CMN_RETURNED_ATTRS)
+            | UInt32(ATTR_CMN_NAME)
+            | UInt32(ATTR_CMN_OBJTYPE)
+            | UInt32(ATTR_CMN_MODTIME)
+        attrList.fileattr = UInt32(ATTR_FILE_ALLOCSIZE)
 
-            let mtime = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
-            let size: UInt64
-            if ftype == S_IFDIR {
-                size = CleanupEngine.diskUsageBytes(at: fileURL.path, isCancelled: isCancelled)
-            } else {
-                size = UInt64(max(0, st.st_blocks)) * 512
-            }
+        func recordRegularFile(toolName: String, absPath: String, displayLabel: String, size: UInt64, mtimeSec: Int) {
             guard size > 0 else { return }
-
             // 强制 24 小时活跃保护：永不勾选最近 24 小时内修改的会话
-            if mtime >= activeCutoff {
+            if mtimeSec >= activeCutoffSec {
                 result.activeProtectedCount += 1
                 result.activeProtectedBytes &+= size
                 return
             }
-            if mtime >= retentionCutoff {
+            if mtimeSec >= retentionCutoffSec {
                 result.recentSkippedCount += 1
                 result.recentSkippedBytes &+= size
                 return
             }
             result.candidates.append(SessionCandidate(
                 toolName: toolName,
-                url: fileURL,
+                url: URL(fileURLWithPath: absPath),
                 displayLabel: displayLabel,
                 sizeBytes: size,
-                modifiedAt: mtime
+                modifiedAt: Date(timeIntervalSince1970: TimeInterval(mtimeSec))
             ))
         }
 
-        // 1) Claude Code: ~/.claude/projects/<project>/*.jsonl
-        let claudeProjects = home.appendingPathComponent(".claude/projects", isDirectory: true)
-        if CleanupEngine.isNonSymlinkDirectory(claudeProjects),
-           let projectDirs = try? fm.contentsOfDirectory(at: claudeProjects, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-            for projDir in projectDirs.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                if isCancelled() { break }
-                guard CleanupEngine.isNonSymlinkDirectory(projDir),
-                      let entries = try? fm.contentsOfDirectory(at: projDir, includingPropertiesForKeys: nil, options: []) else { continue }
-                for entry in entries where entry.pathExtension == "jsonl" {
-                    let label = "\(projDir.lastPathComponent)/\(entry.lastPathComponent)"
-                    evaluateSessionFile(toolName: "Claude Code", fileURL: entry, displayLabel: label)
+        /// 单趟 APFS `getattrlistbulk` 扫描（`O_NOFOLLOW` 拒绝任何符号链接，根目录一次性 `isSafeUserTarget` 校验）。
+        func scanTreeBulk(
+            root: URL,
+            toolName: String,
+            extSuffix: String,
+            maxDepth: Int?,
+            skipHiddenTopDirs: Bool
+        ) {
+            guard isSafeUserTarget(root, home: home), CleanupEngine.isNonSymlinkDirectory(root) else { return }
+            var pending: [(absPath: String, relPrefix: String, depth: Int)] = [(root.path, "", 0)]
+            pending.reserveCapacity(64)
+
+            while let (dirPath, relPrefix, depth) = pending.popLast() {
+                if isCancelled() { return }
+                let fd = open(dirPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                if fd >= 0 {
+                    var usedBulk = true
+                    var batches = 0
+                    while true {
+                        if isCancelled() {
+                            close(fd)
+                            return
+                        }
+                        let count = getattrlistbulk(fd, &attrList, rawBuffer, bufferSize, 0)
+                        if count == 0 { break }
+                        if count < 0 {
+                            if batches == 0 { usedBulk = false }
+                            break
+                        }
+                        batches += 1
+                        var cursor = rawBuffer
+                        for _ in 0..<Int(count) {
+                            let entryLen = cursor.loadUnaligned(as: UInt32.self)
+                            if entryLen == 0 { break }
+                            var field = cursor.advanced(by: MemoryLayout<UInt32>.size)
+                            let returned = field.loadUnaligned(as: attribute_set_t.self)
+                            field = field.advanced(by: MemoryLayout<attribute_set_t>.size)
+
+                            var namePtr: UnsafeMutablePointer<CChar>?
+                            if (returned.commonattr & UInt32(ATTR_CMN_NAME)) != 0 {
+                                let ref = field.loadUnaligned(as: attrreference_t.self)
+                                namePtr = field.advanced(by: Int(ref.attr_dataoffset)).assumingMemoryBound(to: CChar.self)
+                                field = field.advanced(by: MemoryLayout<attrreference_t>.size)
+                            }
+                            var objType: UInt32 = 0
+                            if (returned.commonattr & UInt32(ATTR_CMN_OBJTYPE)) != 0 {
+                                objType = field.loadUnaligned(as: fsobj_type_t.self)
+                                field = field.advanced(by: MemoryLayout<fsobj_type_t>.size)
+                            }
+                            var mtimeSec = 0
+                            if (returned.commonattr & UInt32(ATTR_CMN_MODTIME)) != 0 {
+                                let ts = field.loadUnaligned(as: timespec.self)
+                                mtimeSec = ts.tv_sec
+                                field = field.advanced(by: MemoryLayout<timespec>.size)
+                            }
+                            var allocSize: Int64 = 0
+                            if (returned.fileattr & UInt32(ATTR_FILE_ALLOCSIZE)) != 0 {
+                                allocSize = field.loadUnaligned(as: off_t.self)
+                            }
+
+                            if let namePtr {
+                                let name = String(cString: namePtr)
+                                if name != "." && name != ".." {
+                                    if objType == UInt32(VDIR.rawValue) {
+                                        let canDescend = maxDepth.map { depth < $0 } ?? true
+                                        if canDescend && !(skipHiddenTopDirs && depth == 0 && name.hasPrefix(".")) {
+                                            let nextRel = relPrefix.isEmpty ? name : relPrefix + "/" + name
+                                            pending.append((dirPath + "/" + name, nextRel, depth + 1))
+                                        }
+                                    } else if objType == UInt32(VREG.rawValue) {
+                                        let depthAllowed = maxDepth.map { depth == $0 } ?? true
+                                        if depthAllowed && name.count > extSuffix.count && name.hasSuffix(extSuffix) && !protectedFileNames.contains(name) {
+                                            let label = relPrefix.isEmpty ? name : relPrefix + "/" + name
+                                            recordRegularFile(
+                                                toolName: toolName,
+                                                absPath: dirPath + "/" + name,
+                                                displayLabel: label,
+                                                size: UInt64(max(0, allocSize)),
+                                                mtimeSec: mtimeSec
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            cursor = cursor.advanced(by: Int(entryLen))
+                        }
+                    }
+                    close(fd)
+                    if usedBulk { continue }
+                }
+
+                // 非 APFS 回退路径（绝不跟随符号链接）
+                guard let dir = opendir(dirPath) else { continue }
+                defer { closedir(dir) }
+                while let entryPtr = readdir(dir) {
+                    if isCancelled() { return }
+                    let name = withUnsafePointer(to: entryPtr.pointee.d_name) {
+                        $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
+                    }
+                    if name == "." || name == ".." { continue }
+                    let childPath = dirPath + "/" + name
+                    var st = stat()
+                    guard lstat(childPath, &st) == 0 else { continue }
+                    let ftype = st.st_mode & S_IFMT
+                    if ftype == S_IFDIR {
+                        let canDescend = maxDepth.map { depth < $0 } ?? true
+                        if canDescend && !(skipHiddenTopDirs && depth == 0 && name.hasPrefix(".")) {
+                            let nextRel = relPrefix.isEmpty ? name : relPrefix + "/" + name
+                            pending.append((childPath, nextRel, depth + 1))
+                        }
+                    } else if ftype == S_IFREG {
+                        let depthAllowed = maxDepth.map { depth == $0 } ?? true
+                        if depthAllowed && name.count > extSuffix.count && name.hasSuffix(extSuffix) && !protectedFileNames.contains(name) {
+                            let label = relPrefix.isEmpty ? name : relPrefix + "/" + name
+                            recordRegularFile(
+                                toolName: toolName,
+                                absPath: childPath,
+                                displayLabel: label,
+                                size: UInt64(max(0, st.st_blocks)) * 512,
+                                mtimeSec: st.st_mtimespec.tv_sec
+                            )
+                        }
+                    }
                 }
             }
         }
 
-        // 2) Codex CLI: ~/.codex/sessions/<YYYY>/<MM>/<DD>/*.jsonl（不跟随任何符号链接目录）
-        let codexSessions = home.appendingPathComponent(".codex/sessions", isDirectory: true)
-        for item in collectNonSymlinkFiles(under: codexSessions, extensionFilter: "jsonl", isCancelled: isCancelled) {
-            let rel = item.path.replacingOccurrences(of: codexSessions.path + "/", with: "")
-            evaluateSessionFile(toolName: "Codex CLI", fileURL: item, displayLabel: rel)
-        }
+        // 1) Claude Code: ~/.claude/projects/<project>/*.jsonl
+        scanTreeBulk(
+            root: home.appendingPathComponent(".claude/projects", isDirectory: true),
+            toolName: "Claude Code",
+            extSuffix: ".jsonl",
+            maxDepth: 1,
+            skipHiddenTopDirs: true
+        )
 
-        // 3) OpenCode: ~/.local/share/opencode/storage/session/**/*.json（不跟随任何符号链接目录）
-        let opencodeSessions = home.appendingPathComponent(".local/share/opencode/storage/session", isDirectory: true)
-        for item in collectNonSymlinkFiles(under: opencodeSessions, extensionFilter: "json", isCancelled: isCancelled) {
-            let rel = item.path.replacingOccurrences(of: opencodeSessions.path + "/", with: "")
-            evaluateSessionFile(toolName: "OpenCode", fileURL: item, displayLabel: rel)
-        }
+        // 2) Codex CLI: ~/.codex/sessions/<YYYY>/<MM>/<DD>/*.jsonl
+        scanTreeBulk(
+            root: home.appendingPathComponent(".codex/sessions", isDirectory: true),
+            toolName: "Codex CLI",
+            extSuffix: ".jsonl",
+            maxDepth: nil,
+            skipHiddenTopDirs: false
+        )
+
+        // 3) OpenCode: ~/.local/share/opencode/storage/session/**/*.json
+        scanTreeBulk(
+            root: home.appendingPathComponent(".local/share/opencode/storage/session", isDirectory: true),
+            toolName: "OpenCode",
+            extSuffix: ".json",
+            maxDepth: nil,
+            skipHiddenTopDirs: false
+        )
 
         result.candidates.sort { $0.sizeBytes > $1.sizeBytes }
         return result
@@ -496,6 +631,8 @@ enum AICleanupEngine {
     static func scanWorktrees(configURL: URL, ctx: ProcessRunner.NativeTaskContext? = nil, isCancelled: @escaping () -> Bool = { false }) -> [WorktreeInfo] {
         let gitURL = URL(fileURLWithPath: "/usr/bin/git")
         let repos = discoverConfiguredGitRepos(configURL: configURL)
+        // 一次性采集本机进程表，替代每个 worktree 单独 fork pgrep -f
+        let processSnapshot = DarwinProcessInspector.captureCommandSnapshot()
         var all: [WorktreeInfo] = []
 
         for (repoName, repoRoot) in repos {
@@ -539,10 +676,10 @@ enum AICleanupEngine {
             let linkedEntries = Array(entries.dropFirst())
             let allPaths = entries.map { URL(fileURLWithPath: $0.path).standardizedFileURL.path }
 
-            for item in linkedEntries {
-                if ctx?.isCancelled == true || isCancelled() { break }
+            func inspectLinkedWorktree(_ item: (path: String, branch: String, detached: Bool, locked: Bool)) -> WorktreeInfo? {
+                if ctx?.isCancelled == true || isCancelled() { return nil }
                 let wtURL = URL(fileURLWithPath: item.path, isDirectory: true).standardizedFileURL
-                guard CleanupEngine.isRealDirectory(wtURL) else { continue }
+                guard CleanupEngine.isRealDirectory(wtURL) else { return nil }
 
                 var locks: [String] = []
                 if !isSafeUserTarget(wtURL) {
@@ -555,10 +692,8 @@ enum AICleanupEngine {
                 if allPaths.contains(where: { $0 != wtURL.path && $0.hasPrefix(wtURL.path + "/") }) {
                     locks.append("目录内包含其他嵌套 worktree")
                 }
-                // 活跃进程检查（对路径做正则转义并加边界，防止正则元字符误匹配）
-                let escapedPath = NSRegularExpression.escapedPattern(for: wtURL.path)
-                let pgrepRes = Shell.run(URL(fileURLWithPath: "/usr/bin/pgrep"), ["-f", "(^|[[:space:]=:\"'])" + escapedPath + "(/|$|[[:space:]\"'])"], timeout: 3.0, cancelContext: ctx)
-                if pgrepRes.status == 0 {
+                // 活跃进程检查（内存快照边界匹配，零子进程开销）
+                if DarwinProcessInspector.hasProcess(in: processSnapshot, referencingPath: wtURL.path) {
                     locks.append("检测到关联进程正在运行")
                 }
                 // Git 操作中间态检查（rebase/merge/cherry-pick/revert）
@@ -605,7 +740,7 @@ enum AICleanupEngine {
                     idleDays = 0
                 }
 
-                all.append(WorktreeInfo(
+                return WorktreeInfo(
                     repoName: repoName,
                     repoRoot: repoRoot,
                     path: wtURL,
@@ -613,7 +748,27 @@ enum AICleanupEngine {
                     sizeBytes: size,
                     idleDays: idleDays,
                     lockReasons: locks
-                ))
+                )
+            }
+
+            if linkedEntries.count >= 2 {
+                var slots = [WorktreeInfo?](repeating: nil, count: linkedEntries.count)
+                let slotLock = NSLock()
+                DispatchQueue.concurrentPerform(iterations: linkedEntries.count) { idx in
+                    let info = inspectLinkedWorktree(linkedEntries[idx])
+                    slotLock.lock()
+                    slots[idx] = info
+                    slotLock.unlock()
+                }
+                for info in slots.compactMap({ $0 }) {
+                    all.append(info)
+                }
+            } else {
+                for item in linkedEntries {
+                    if let info = inspectLinkedWorktree(item) {
+                        all.append(info)
+                    }
+                }
             }
         }
         return all
@@ -733,12 +888,93 @@ enum AICleanupEngine {
         var unreadableManifests: [String] = []
     }
 
+    /// 使用 `getattrlistbulk` 单趟建立 `blobs/` 目录下的常规文件大小索引，避免逐个 Blob `lstat`。
+    private static func indexRegularFileSizes(in dir: URL, isCancelled: () -> Bool) -> [String: UInt64] {
+        var sizes: [String: UInt64] = [:]
+        guard CleanupEngine.isNonSymlinkDirectory(dir) else { return sizes }
+
+        let fd = open(dir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        if fd >= 0 {
+            defer { close(fd) }
+            let bufferSize = 128 * 1024
+            let rawBuffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 8)
+            defer { rawBuffer.deallocate() }
+            var attrList = attrlist()
+            attrList.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+            attrList.commonattr = UInt32(ATTR_CMN_RETURNED_ATTRS) | UInt32(ATTR_CMN_NAME) | UInt32(ATTR_CMN_OBJTYPE)
+            attrList.fileattr = UInt32(ATTR_FILE_ALLOCSIZE)
+
+            var usedBulk = true
+            var batches = 0
+            while true {
+                if isCancelled() { return sizes }
+                let count = getattrlistbulk(fd, &attrList, rawBuffer, bufferSize, 0)
+                if count == 0 { break }
+                if count < 0 {
+                    if batches == 0 { usedBulk = false }
+                    break
+                }
+                batches += 1
+                var cursor = rawBuffer
+                for _ in 0..<Int(count) {
+                    let entryLen = cursor.loadUnaligned(as: UInt32.self)
+                    if entryLen == 0 { break }
+                    var field = cursor.advanced(by: MemoryLayout<UInt32>.size)
+                    let returned = field.loadUnaligned(as: attribute_set_t.self)
+                    field = field.advanced(by: MemoryLayout<attribute_set_t>.size)
+
+                    var namePtr: UnsafeMutablePointer<CChar>?
+                    if (returned.commonattr & UInt32(ATTR_CMN_NAME)) != 0 {
+                        let ref = field.loadUnaligned(as: attrreference_t.self)
+                        namePtr = field.advanced(by: Int(ref.attr_dataoffset)).assumingMemoryBound(to: CChar.self)
+                        field = field.advanced(by: MemoryLayout<attrreference_t>.size)
+                    }
+                    var objType: UInt32 = 0
+                    if (returned.commonattr & UInt32(ATTR_CMN_OBJTYPE)) != 0 {
+                        objType = field.loadUnaligned(as: fsobj_type_t.self)
+                        field = field.advanced(by: MemoryLayout<fsobj_type_t>.size)
+                    }
+                    var allocSize: Int64 = 0
+                    if (returned.fileattr & UInt32(ATTR_FILE_ALLOCSIZE)) != 0 {
+                        allocSize = field.loadUnaligned(as: off_t.self)
+                    }
+                    if objType == UInt32(VREG.rawValue), let namePtr {
+                        let name = String(cString: namePtr)
+                        if !name.hasPrefix(".") {
+                            sizes[name] = UInt64(max(0, allocSize))
+                        }
+                    }
+                    cursor = cursor.advanced(by: Int(entryLen))
+                }
+            }
+            if usedBulk { return sizes }
+        }
+
+        guard let d = opendir(dir.path) else { return sizes }
+        defer { closedir(d) }
+        while let entryPtr = readdir(d) {
+            if isCancelled() { return sizes }
+            let name = withUnsafePointer(to: entryPtr.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
+            }
+            if name.hasPrefix(".") { continue }
+            var st = stat()
+            if lstat(dir.path + "/" + name, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG {
+                sizes[name] = UInt64(max(0, st.st_blocks)) * 512
+            }
+        }
+        return sizes
+    }
+
     /// 严格引用计数审计 Ollama 模型与孤儿 Blob：若任一 manifest 无法解析，记录错误并禁止删除任何 Blob（Fail-Closed）。
     static func auditOllamaModels(ollamaRoot: URL, isCancelled: () -> Bool = { false }) -> OllamaAuditResult {
         var result = OllamaAuditResult()
         let manifestsDir = ollamaRoot.appendingPathComponent("manifests", isDirectory: true)
         let blobsDir = ollamaRoot.appendingPathComponent("blobs", isDirectory: true)
         guard CleanupEngine.isNonSymlinkDirectory(ollamaRoot) else { return result }
+
+        let blobSizes = indexRegularFileSizes(in: blobsDir, isCancelled: isCancelled)
+        if isCancelled() { return result }
 
         let fm = FileManager.default
         var referencedDigests = Set<String>()
@@ -776,10 +1012,8 @@ enum AICleanupEngine {
                 var modelBytes: UInt64 = 0
                 for digest in modelDigests {
                     let blobName = digest.replacingOccurrences(of: ":", with: "-")
-                    let blobURL = blobsDir.appendingPathComponent(blobName)
-                    var bst = stat()
-                    if lstat(blobURL.path, &bst) == 0 {
-                        modelBytes &+= UInt64(max(0, bst.st_blocks)) * 512
+                    if let bytes = blobSizes[blobName] {
+                        modelBytes &+= bytes
                     }
                 }
 
@@ -790,20 +1024,13 @@ enum AICleanupEngine {
         }
 
         // 查找 blobs 目录下未被任何 manifest 引用的完整孤儿文件（严格 64 位十六进制，跳过 *-partial 等下载中临时文件）
-        if result.unreadableManifests.isEmpty,
-           CleanupEngine.isNonSymlinkDirectory(blobsDir),
-           let blobFiles = try? fm.contentsOfDirectory(at: blobsDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-            for blob in blobFiles {
+        if result.unreadableManifests.isEmpty {
+            for (fileName, bytes) in blobSizes {
                 if isCancelled() { return result }
-                let fileName = blob.lastPathComponent
                 guard isCompleteSha256BlobName(fileName) else { continue }
                 let digest = "sha256:" + String(fileName.dropFirst("sha256-".count))
                 if !referencedDigests.contains(digest) {
-                    var bst = stat()
-                    if lstat(blob.path, &bst) == 0, (bst.st_mode & S_IFMT) == S_IFREG {
-                        let bytes = UInt64(max(0, bst.st_blocks)) * 512
-                        result.orphanBlobs.append((blob, bytes))
-                    }
+                    result.orphanBlobs.append((blobsDir.appendingPathComponent(fileName), bytes))
                 }
             }
         }
@@ -920,8 +1147,7 @@ enum AICleanupEngine {
         ctx.emit("恢复说明：[零引用残留 · 移入废纸篓可还原] 仅移走未被任何 Ollama manifest 引用的孤儿权重块，不影响现有可用模型。\n")
 
         if preview { return 0 }
-        let ollamaProc = Shell.run(URL(fileURLWithPath: "/usr/bin/pgrep"), ["-x", "ollama"], timeout: 3.0, cancelContext: ctx)
-        if ollamaProc.status == 0 {
+        if DarwinProcessInspector.hasRunningProcess(exactName: "ollama") {
             ctx.emit("提示：检测到 Ollama 正在运行，若正在拉取模型建议等待完成后再清理。\n")
         }
         guard confirmStdin else {
@@ -1090,42 +1316,6 @@ enum AICleanupEngine {
     }
 
     // MARK: - 辅助工具
-
-    /// 安全递归遍历目录（基于 `opendir + lstat`，绝不跟随任何符号链接目录）。
-    private static func collectNonSymlinkFiles(
-        under root: URL,
-        extensionFilter: String,
-        isCancelled: () -> Bool
-    ) -> [URL] {
-        guard CleanupEngine.isNonSymlinkDirectory(root) else { return [] }
-        var files: [URL] = []
-        var pending = [root.path]
-        while let dirPath = pending.popLast() {
-            if isCancelled() { break }
-            guard let dir = opendir(dirPath) else { continue }
-            defer { closedir(dir) }
-            while let entryPtr = readdir(dir) {
-                if isCancelled() { break }
-                let name = withUnsafePointer(to: entryPtr.pointee.d_name) {
-                    $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
-                }
-                if name == "." || name == ".." { continue }
-                let childPath = dirPath + "/" + name
-                var st = stat()
-                guard lstat(childPath, &st) == 0 else { continue }
-                let ftype = st.st_mode & S_IFMT
-                if ftype == S_IFDIR {
-                    pending.append(childPath)
-                } else if ftype == S_IFREG {
-                    let url = URL(fileURLWithPath: childPath)
-                    if url.pathExtension == extensionFilter {
-                        files.append(url)
-                    }
-                }
-            }
-        }
-        return files
-    }
 
     /// 校验 Ollama Blob 文件名是否为完整的 `sha256-<64位小写十六进制>`，跳过 `-partial` 等下载中临时文件。
     static func isCompleteSha256BlobName(_ name: String) -> Bool {
