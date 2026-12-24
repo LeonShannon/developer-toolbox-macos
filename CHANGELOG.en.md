@@ -2,7 +2,25 @@
 
 [简体中文](CHANGELOG.md) | English | [Back to README](README.en.md)
 
+## 2026-12-24
+
+- **End-to-End Performance Overhaul (Zero-Fork Darwin Inspector, Bulk Scans & WMO)**: Introduced a native Darwin `libproc` / `sysctl` process inspector replacing high-frequency `pgrep` calls; upgraded disk usage, AI session, and Ollama audits to 256KB `getattrlistbulk` single-pass scans with multi-core fan-out; added precompiled zero-allocation log matchers and batched attributed-text rendering; added zero-allocation wireless IPv4 parsing and static regex precompilation; enabled Swift `-whole-module-optimization` in `build.sh`; handled HarmonyOS `hdc tconn` already-connected output cleanly.
+- **Direct Pgyer Package Upload & Bugly Upload History**: Upgraded **Symbol Upload** to **Upload & Release** with native 3-step COS upload for `.apk` / `.hap` / `.ipa`, API host failover, macOS Keychain storage, quick upload from build output, and a **Latest Build** browser link for the active Android project; added a quick **Upload History** link to the Bugly card.
+- **AI Workspace Cleanup & Tiered Cleanup Engine Refactor**: Split **Space & Cache Cleanup** into dedicated engines and view controllers tiered by build-speed impact; added native AI Workspace Cleanup (AI CLI sessions with 24h active protection, safety-locked Agent Git Worktrees with automatic `prune`, local LLM ledger & Fail-Closed Ollama orphan blob reclamation, read-only AI Skills health audit) with local cleanup history and 2-week regrowth hints; fixed targeted ABI artifact resolution and P50 stats; added unified `AppLog` diagnostics and local network permission declarations.
+
+## 2026-12-21
+
+- **Upgraded Device Logs Interaction**: Added **My App** quick toggle, `All / D+ / I+ / W+ / E+` segmented level picker, extended `LogQuery` syntax (`-tag:` / `-word` exclusions, multi-tag & `=exact` match, level shorthands), right-click single-line tag filtering & copy all errors for AI, pause-with-background-buffering (`⇧⌘P`), troubleshooting marker lines (`⌥⌘M`), smart scroll-to-bottom, error jump, `⌘L` focus filter, and log export.
+- **Wireless USB-to-Wi-Fi & Self-Healing Enhancements**: Improved multi-source IP filtering, subnet alignment, TCP probing, and offline auto-reconnect, with self-tests for virtual NIC filtering and state validation.
+- **Build Speedups, 7-Day Phased Metrics & AI Tuning Report**: Added targeted ABI injection, parallel incremental builds, and compile/install/launch timing breakdowns for Android & HarmonyOS; added 7-day build history summaries and one-click AI tuning report export; added `清理项目空间.command` deep workspace cleanup script with impact descriptions; introduced process-tree termination, native concurrent device discovery, shell timeouts, and zero-regex log parsing.
+
+## 2026-12-14
+
+- **Top-Bar Device Screenshot**: Moved device screenshot controls into the top action bar (`⇧⌘S` quick capture & save last screenshot to Desktop) and removed the standalone sidebar screenshot page.
+
 ## 2026-12-11
+
+- **Native Concurrent Swift Cleanup Engine**: Introduced a native Swift concurrent cleanup and historical artifact inventory engine with native task streaming and Slide-to-Confirm support in the output panel.
 
 - **Wellness Assistant (20-20-20 Eye Rest, Stand Breaks & Hydration)**: Added the **Wellness** page under the sidebar **WELLNESS** section with three progress rings and eye/sciatica-friendly tips (all timers and stats stay local); supports build-time eye nudges on builds > 15s, Smart Pause (auto-reset on idle, defer during Zoom, Tencent Meeting, or native fullscreen, or Ignore DND), and macOS system notifications with quick actions plus automatic top-right floating banner and sound fallback when delivery fails or banner style is disabled.
 - **Menu Bar Customization & Live Preview**: Added a live menu bar preview strip in Settings to toggle main icon visibility, choose from 5 icon styles (Terminal / Toolbox / Build / Package / Dev), configure left-click behavior (Open Window / Quick Menu), show Task State or Device Count badges, and open a status bar quick menu.
