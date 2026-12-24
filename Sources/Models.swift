@@ -1279,6 +1279,27 @@ enum DeviceDiscovery {
 // MARK: - 日志筛选
 
 struct LogQuery: Equatable {
+    struct CompiledTagFilter: Equatable {
+        let exactValue: String?
+        let matcher: FastTextMatcher?
+
+        init(_ raw: String) {
+            if raw.hasPrefix("=") {
+                self.exactValue = String(raw.dropFirst())
+                self.matcher = nil
+            } else {
+                self.exactValue = nil
+                self.matcher = FastTextMatcher(raw)
+            }
+        }
+
+        @inline(__always)
+        func matches(_ candidate: String) -> Bool {
+            if let exactValue { return candidate == exactValue }
+            return matcher?.matches(candidate) ?? false
+        }
+    }
+
     private static let tokens = try! NSRegularExpression(pattern: #"(?:[^\s"]+|"[^"]*")+"#)
     static let levels: [String: Int] = [
         "v": 1, "verbose": 1,
@@ -1289,6 +1310,7 @@ struct LogQuery: Equatable {
         "f": 6, "fatal": 6, "a": 6, "assert": 6,
     ]
     var package = ""
+    var packageColonPrefix = ""
     var tag = ""
     var tags: [String] = []
     var excludedTags: [String] = []
@@ -1296,6 +1318,12 @@ struct LogQuery: Equatable {
     var words: [String] = []
     var excludedWords: [String] = []
     var error: String?
+
+    // 预编译零分配匹配器，避免在 8,000+ 行热循环中反复分配字符串与触发 ICU 排序规则。
+    var compiledTags: [CompiledTagFilter] = []
+    var compiledExcludedTags: [CompiledTagFilter] = []
+    var compiledWords: [FastTextMatcher] = []
+    var compiledExcludedWords: [FastTextMatcher] = []
 
     var isEmpty: Bool {
         package.isEmpty && tags.isEmpty && excludedTags.isEmpty && level == 0 && words.isEmpty && excludedWords.isEmpty
@@ -1372,6 +1400,13 @@ struct LogQuery: Equatable {
         if minLevel > level {
             level = minLevel
         }
+        if !package.isEmpty {
+            packageColonPrefix = package + ":"
+        }
+        compiledTags = tags.map(CompiledTagFilter.init)
+        compiledExcludedTags = excludedTags.map(CompiledTagFilter.init)
+        compiledWords = words.map(FastTextMatcher.init)
+        compiledExcludedWords = excludedWords.map(FastTextMatcher.init)
     }
 }
 
@@ -1549,34 +1584,41 @@ struct LogLine {
             && (keyword.isEmpty || message.localizedCaseInsensitiveContains(keyword))
     }
 
-    private static func tagMatches(_ candidate: String, filter: String) -> Bool {
-        if filter.hasPrefix("=") {
-            return candidate == String(filter.dropFirst())
-        }
-        return candidate.localizedCaseInsensitiveContains(filter)
-    }
-
     /// 按完整筛选条件匹配。Android 用 UID 过滤包名，鸿蒙用进程名；支持多 Tag 模糊匹配、排除语法与人工标记穿透。
+    @inline(__always)
     func matches(_ query: LogQuery, android: Bool, uids: Set<Int>?) -> Bool {
         guard query.error == nil else { return false }
         if isMarker { return true }
         guard level >= query.level else { return false }
-        if android && !query.package.isEmpty {
-            guard let uid, uids?.contains(uid) == true else { return false }
-        } else if !android && !query.package.isEmpty {
-            guard processName == query.package || processName.hasPrefix(query.package + ":") else { return false }
+        if !query.package.isEmpty {
+            if android {
+                guard let uid, uids?.contains(uid) == true else { return false }
+            } else {
+                guard processName == query.package || processName.hasPrefix(query.packageColonPrefix) else { return false }
+            }
         }
-        if !query.tags.isEmpty {
-            guard query.tags.contains(where: { Self.tagMatches(tag, filter: $0) }) else { return false }
+        if !query.compiledTags.isEmpty {
+            var matched = false
+            for filter in query.compiledTags where filter.matches(tag) {
+                matched = true
+                break
+            }
+            if !matched { return false }
         }
-        if !query.excludedTags.isEmpty {
-            guard !query.excludedTags.contains(where: { Self.tagMatches(tag, filter: $0) }) else { return false }
+        if !query.compiledExcludedTags.isEmpty {
+            for filter in query.compiledExcludedTags where filter.matches(tag) {
+                return false
+            }
         }
-        if !query.words.isEmpty {
-            guard query.words.allSatisfy({ message.localizedCaseInsensitiveContains($0) || tag.localizedCaseInsensitiveContains($0) }) else { return false }
+        if !query.compiledWords.isEmpty {
+            for matcher in query.compiledWords {
+                if !matcher.matches(message) && !matcher.matches(tag) { return false }
+            }
         }
-        if !query.excludedWords.isEmpty {
-            guard !query.excludedWords.contains(where: { message.localizedCaseInsensitiveContains($0) || tag.localizedCaseInsensitiveContains($0) }) else { return false }
+        if !query.compiledExcludedWords.isEmpty {
+            for matcher in query.compiledExcludedWords {
+                if matcher.matches(message) || matcher.matches(tag) { return false }
+            }
         }
         return true
     }

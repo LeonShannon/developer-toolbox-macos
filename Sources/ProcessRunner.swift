@@ -636,9 +636,11 @@ final class ProcessRunner {
         }
         let follow = isAtEnd
         let storage = outputView.textStorage
-        let baseOffset = storage?.length ?? (outputView.string as NSString).length
-        let combined = NSMutableAttributedString()
-        var currentOffset = baseOffset
+        let baseOffset = storage?.length ?? outputView.string.utf16.count
+        var joined = String()
+        joined.reserveCapacity(entries.reduce(0) { $0 + $1.text.utf8.count })
+        var errorRuns: [NSRange] = []
+        var localOffset = 0
         var shouldShowConfirmation = false
 
         for entry in entries {
@@ -677,19 +679,34 @@ final class ProcessRunner {
                 } else if isErrorStream && !trimmed.isEmpty {
                     if stderrLines.count < 120 { stderrLines.append(line) }
                 }
-                let piece = line + suffix
-                let pieceLen = (piece as NSString).length
-                let range = NSRange(location: currentOffset, length: pieceLen)
-                currentOffset += pieceLen
-                combined.append(NSAttributedString(string: piece, attributes: isMatchedError ? Self.errorAttributes : Self.regularAttributes))
-                if isMatchedError && firstMatchedRange == nil { firstMatchedRange = range }
-                if isErrorStream && !isMatchedError && !trimmed.isEmpty && stderrTextRanges.count < 120 {
-                    stderrTextRanges.append(range)
+                joined.append(line)
+                if !suffix.isEmpty { joined.append(suffix) }
+                let pieceLen = line.utf16.count + suffix.utf16.count
+                let globalRange = NSRange(location: baseOffset + localOffset, length: pieceLen)
+                if isMatchedError {
+                    if let lastIdx = errorRuns.indices.last,
+                       errorRuns[lastIdx].location + errorRuns[lastIdx].length == localOffset {
+                        errorRuns[lastIdx].length += pieceLen
+                    } else {
+                        errorRuns.append(NSRange(location: localOffset, length: pieceLen))
+                    }
+                    if firstMatchedRange == nil { firstMatchedRange = globalRange }
+                } else if isErrorStream && !trimmed.isEmpty && stderrTextRanges.count < 120 {
+                    stderrTextRanges.append(globalRange)
                 }
+                localOffset += pieceLen
             }
         }
 
-        if combined.length > 0 {
+        if localOffset > 0 {
+            let combined = NSMutableAttributedString(string: joined, attributes: Self.regularAttributes)
+            if !errorRuns.isEmpty {
+                combined.beginEditing()
+                for run in errorRuns {
+                    combined.addAttributes(Self.errorAttributes, range: run)
+                }
+                combined.endEditing()
+            }
             storage?.beginEditing()
             storage?.append(combined)
             storage?.endEditing()

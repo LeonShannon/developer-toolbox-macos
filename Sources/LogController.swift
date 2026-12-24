@@ -3,11 +3,12 @@ import AppKit
 /// 支持右键单行上下文快捷筛选（只看/排除 Tag、复制行/错误、插入标记）的日志视图。
 private final class LogTextView: NSTextView {
     var contextMenuProvider: ((Int) -> NSMenu?)?
+    var lineIndexResolver: ((Int) -> Int)?
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let point = convert(event.locationInWindow, from: nil)
         let charIndex = characterIndexForInsertion(at: point)
-        let lineIndex = Self.lineIndex(at: charIndex, in: string)
+        let lineIndex = lineIndexResolver?(charIndex) ?? Self.lineIndex(at: charIndex, in: string)
         if let custom = contextMenuProvider?(lineIndex) {
             return custom
         }
@@ -100,7 +101,7 @@ final class LogController: NSObject, NSSearchFieldDelegate {
             lines.append(contentsOf: batch)
             if lines.count > maxBufferedLines {
                 skipped = true
-                lines.removeFirst(lines.count - maxBufferedLines)
+                lines = Array(lines.suffix(maxBufferedLines))
             }
             lock.unlock()
         }
@@ -150,6 +151,16 @@ final class LogController: NSObject, NSSearchFieldDelegate {
     private var markerSequence = 0
     private var scrollObserver: NSObjectProtocol?
     private static let queryTokenRegex = try! NSRegularExpression(pattern: #"(?:[^\s"]+|"[^"]*")+"#)
+    private static let markerDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+    private static let exportDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd-HHmmss"
+        return f
+    }()
 
     private static let levelAttributes: [[NSAttributedString.Key: Any]] = {
         let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
@@ -344,6 +355,9 @@ final class LogController: NSObject, NSSearchFieldDelegate {
         logScroll.setContentHuggingPriority(.init(1), for: .vertical)
         logScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 160).isActive = true
         logTextView.setAccessibilityLabel("日志正文")
+        logTextView.lineIndexResolver = { [weak self] charIndex in
+            self?.lineIndexBinarySearch(at: charIndex) ?? -1
+        }
         logTextView.contextMenuProvider = { [weak self] lineIndex in
             self?.makeContextMenu(forLineIndex: lineIndex)
         }
@@ -620,6 +634,25 @@ final class LogController: NSObject, NSSearchFieldDelegate {
 
     // MARK: - 右键快捷筛选与操作
 
+    /// O(log N) 二分查找光标字符偏移对应的日志行号，替代逐字符扫换行符。
+    private func lineIndexBinarySearch(at charIndex: Int) -> Int {
+        guard !displayedLineRanges.isEmpty else { return -1 }
+        var low = 0
+        var high = displayedLineRanges.count - 1
+        while low <= high {
+            let mid = low + (high - low) / 2
+            let range = displayedLineRanges[mid]
+            if charIndex < range.location {
+                high = mid - 1
+            } else if charIndex >= range.location + range.length {
+                low = mid + 1
+            } else {
+                return mid
+            }
+        }
+        return min(max(low, 0), displayedLineRanges.count - 1)
+    }
+
     private func makeContextMenu(forLineIndex lineIndex: Int) -> NSMenu {
         let menu = NSMenu()
         let clickedLine = displayedLines.indices.contains(lineIndex) ? displayedLines[lineIndex] : nil
@@ -739,9 +772,7 @@ final class LogController: NSObject, NSSearchFieldDelegate {
     func insertMarker() {
         hasStartedOnce = true
         markerSequence += 1
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        let stamp = formatter.string(from: Date())
+        let stamp = Self.markerDateFormatter.string(from: Date())
         let label = L("──── 标记 #\(markerSequence) · \(stamp) ────", "──── Marker #\(markerSequence) · \(stamp) ────")
         let markerLine = LogLine.marker(label)
         history.append(markerLine)
@@ -835,12 +866,10 @@ final class LogController: NSObject, NSSearchFieldDelegate {
         let content = logTextView.string
         guard !content.isEmpty, !displayedLines.isEmpty, let window = pageView.window else { return }
         let panel = NSSavePanel()
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
         let deviceTag = (currentDevice?.label ?? lastDevice?.label ?? "device")
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: " ", with: "_")
-        panel.nameFieldStringValue = "\(deviceTag)-\(formatter.string(from: Date())).log"
+        panel.nameFieldStringValue = "\(deviceTag)-\(Self.exportDateFormatter.string(from: Date())).log"
         panel.allowedContentTypes = [.plainText]
         panel.beginSheetModal(for: window) { response in
             guard response == .OK, let url = panel.url else { return }
@@ -1110,7 +1139,7 @@ final class LogController: NSObject, NSSearchFieldDelegate {
         }
         let trimmed = history.count > historyLimit
         if trimmed {
-            history.removeFirst(history.count - retainedHistory)
+            history = Array(history.suffix(retainedHistory))
         }
 
         // 暂停模式下只缓存数据、更新新到计数，不触碰 UI 文本视图（用户主动修改筛选条件时仍即时响应）
@@ -1172,26 +1201,65 @@ final class LogController: NSObject, NSSearchFieldDelegate {
         let source = rebuild ? history : newLines
         if hasStartedOnce, let storage = logTextView.textStorage {
             if rebuild || !newLines.isEmpty {
-                let output = NSMutableAttributedString()
+                var combinedText = String()
+                combinedText.reserveCapacity(min(source.count * 96, 1_048_576))
+                // 合并相邻同样式区间（styleIndex: -1 表示 marker，0..<levelAttributes.count 表示日志级别），将数千次 NSAttributedString 分配压为 1 次。
+                var styleRuns: [(location: Int, length: Int, styleIndex: Int)] = []
+                styleRuns.reserveCapacity(min(source.count, 512))
                 var appendedLines: [LogLine] = []
+                appendedLines.reserveCapacity(min(source.count, 512))
                 var appendedRanges: [NSRange] = []
+                appendedRanges.reserveCapacity(min(source.count, 512))
                 var appendedErrorIndices: [Int] = []
                 let baseCharOffset = rebuild ? 0 : storage.length
                 let baseLineIndex = rebuild ? 0 : displayedLines.count
+                var currentUTF16Offset = 0
 
                 for line in source where line.matches(query, android: isAndroid, uids: uids) {
-                    let lineText = line.displayText(compact: compact) + "\n"
-                    let attrs = line.isMarker
-                        ? Self.markerAttributes
-                        : Self.levelAttributes[min(max(line.level, 0), Self.levelAttributes.count - 1)]
-                    let nsText = NSAttributedString(string: lineText, attributes: attrs)
-                    let range = NSRange(location: baseCharOffset + output.length, length: nsText.length)
-                    output.append(nsText)
+                    let text = line.displayText(compact: compact)
+                    let lineUTF16Len = text.utf16.count + 1
+                    combinedText.append(text)
+                    combinedText.append("\n")
+
+                    let styleIndex = line.isMarker ? -1 : min(max(line.level, 0), Self.levelAttributes.count - 1)
+                    if let lastIdx = styleRuns.indices.last, styleRuns[lastIdx].styleIndex == styleIndex {
+                        styleRuns[lastIdx].length += lineUTF16Len
+                    } else {
+                        styleRuns.append((currentUTF16Offset, lineUTF16Len, styleIndex))
+                    }
+
+                    let range = NSRange(location: baseCharOffset + currentUTF16Offset, length: lineUTF16Len)
                     if line.level >= 5 {
                         appendedErrorIndices.append(baseLineIndex + appendedLines.count)
                     }
                     appendedLines.append(line)
                     appendedRanges.append(range)
+                    currentUTF16Offset += lineUTF16Len
+                }
+
+                let output: NSMutableAttributedString
+                if combinedText.isEmpty {
+                    output = NSMutableAttributedString()
+                } else {
+                    // 选择出现次数最多的样式作为整段基底属性，跳过多数区间的 addAttributes 调用
+                    var styleCounts = [Int](repeating: 0, count: Self.levelAttributes.count)
+                    for run in styleRuns where run.styleIndex >= 0 && run.styleIndex < styleCounts.count {
+                        styleCounts[run.styleIndex] += 1
+                    }
+                    var baseStyleIndex = 0
+                    var bestCount = styleCounts[0]
+                    for idx in 1..<styleCounts.count where styleCounts[idx] > bestCount {
+                        bestCount = styleCounts[idx]
+                        baseStyleIndex = idx
+                    }
+                    output = NSMutableAttributedString(string: combinedText, attributes: Self.levelAttributes[baseStyleIndex])
+                    let markerAttrs = Self.markerAttributes
+                    output.beginEditing()
+                    for run in styleRuns where run.styleIndex != baseStyleIndex {
+                        let attrs = run.styleIndex == -1 ? markerAttrs : Self.levelAttributes[run.styleIndex]
+                        output.addAttributes(attrs, range: NSRange(location: run.location, length: run.length))
+                    }
+                    output.endEditing()
                 }
 
                 if rebuild {
