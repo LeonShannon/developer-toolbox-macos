@@ -41,6 +41,43 @@ enum ToolboxConfig {
         return supportDirectory.appendingPathComponent("bugly.local.sh")
     }
 
+    static func parseShellConfigValue(_ key: String, in content: String) -> String? {
+        for rawLine in content.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, !line.hasPrefix("#") else { continue }
+            let body = line.hasPrefix("export ") ? String(line.dropFirst(7)).trimmingCharacters(in: .whitespaces) : line
+            guard body.hasPrefix("\(key)=") else { continue }
+            var value = String(body.dropFirst(key.count + 1)).trimmingCharacters(in: .whitespaces)
+            if let quote = value.first, quote == "'" || quote == "\"" {
+                let afterOpen = value.dropFirst()
+                if let closeIdx = afterOpen.firstIndex(of: quote) {
+                    value = String(afterOpen[..<closeIdx])
+                } else {
+                    value = String(afterOpen)
+                }
+            } else if let commentIdx = value.firstIndex(of: "#") {
+                value = String(value[..<commentIdx]).trimmingCharacters(in: .whitespaces)
+            }
+            if !value.isEmpty { return value }
+        }
+        return nil
+    }
+
+    static func buglyAppID() -> String? {
+        guard let content = try? String(contentsOf: buglyConfigURL, encoding: .utf8) else { return nil }
+        return parseShellConfigValue("APP_ID", in: content)
+    }
+
+    static func buglyUploadHistoryURL() -> URL? {
+        guard let appID = buglyAppID(), !appID.isEmpty else { return nil }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "bugly.qq.com"
+        components.path = "/v2/crash-reporting/preferences/dsyms/\(appID)"
+        components.queryItems = [URLQueryItem(name: "pid", value: "1")]
+        return components.url
+    }
+
     private static let cacheLock = NSLock()
     private static var cachedPath: String?
     private static var cachedMtime: Date?

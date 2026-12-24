@@ -1146,6 +1146,18 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
         mappingLabel.widthAnchor.constraint(equalTo: versionLabel.widthAnchor).isActive = true
         card.addFullWidth(UI.separator())
 
+        let historyButton = ActionButton(L("上传历史", "Upload History"), symbol: "arrow.up.right.square") { [weak self] in
+            guard let url = ToolboxConfig.buglyUploadHistoryURL() else {
+                self?.showAlert(
+                    L("未配置 Bugly App ID", "Bugly App ID Not Configured"),
+                    L("请先在 bugly.local.sh 中配置 APP_ID。", "Please configure APP_ID in bugly.local.sh first.")
+                )
+                return
+            }
+            NSWorkspace.shared.open(url)
+        }
+        historyButton.toolTip = L("在浏览器中打开 Bugly 符号表上传历史", "Open Bugly symbol upload history in browser")
+
         let upload = ActionButton("上传到 Bugly", symbol: "arrow.up.circle.fill", style: .prominent) { [weak self] in
             let value = version.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !value.isEmpty else {
@@ -1156,7 +1168,7 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
             let arguments = [value] + (mappingURL.map { [$0.path] } ?? [])
             self?.run(.uploadSymbol, arguments)
         }
-        card.addFullWidth(UI.hstack([UI.spacer(), upload]))
+        card.addFullWidth(UI.hstack([UI.spacer(), historyButton, upload], spacing: 8))
         return card
     }
 
@@ -2497,7 +2509,9 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
               ProcessRunner.parseBuiltPackageURL(
                 from: "打包完成：/tmp/app-debug.apk",
                 expectedExtension: "hap"
-              ) == nil else {
+              ) == nil,
+              ToolboxConfig.parseShellConfigValue("APP_ID", in: "# comment\nAPP_ID='abc123' # prod\nBUNDLE_ID=com.test") == "abc123",
+              ToolboxConfig.parseShellConfigValue("BUNDLE_ID", in: "export BUNDLE_ID=com.test # inline") == "com.test" else {
             print("蒲公英与产物路径解析自检失败")
             exit(1)
         }
