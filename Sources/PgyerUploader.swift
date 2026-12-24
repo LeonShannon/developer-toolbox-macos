@@ -609,7 +609,186 @@ final class PgyerClient {
         return nil
     }
 
+    struct LatestAppInfo {
+        let appPageURL: URL
+        let buildName: String?
+        let buildVersion: String?
+        let buildBuildVersion: String?
+        let buildIdentifier: String?
+    }
+
+    private static func stringValue(_ any: Any?) -> String? {
+        if let str = any as? String { return str }
+        if let num = any as? NSNumber { return num.stringValue }
+        return nil
+    }
+
+    private static func isAndroidBuildItem(_ item: [String: Any]) -> Bool {
+        guard let rawType = stringValue(item["buildType"])?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return false
+        }
+        return rawType == "2" || rawType == "android"
+    }
+
+    private static func makeLatestAppInfo(from item: [String: Any], baseURL: String) -> LatestAppInfo? {
+        let shortcut = (item["buildShortcutUrl"] as? String)?
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let buildKey = (item["buildKey"] as? String)?
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let slug = (shortcut?.isEmpty == false ? shortcut : nil) ?? (buildKey?.isEmpty == false ? buildKey : nil)
+        guard let slug, !slug.isEmpty else { return nil }
+        let trimmedBase = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
+        guard let pageURL = URL(string: "\(trimmedBase)/\(slug)") else { return nil }
+        return LatestAppInfo(
+            appPageURL: pageURL,
+            buildName: item["buildName"] as? String,
+            buildVersion: item["buildVersion"] as? String,
+            buildBuildVersion: stringValue(item["buildBuildVersion"]),
+            buildIdentifier: item["buildIdentifier"] as? String
+        )
+    }
+
+    static func selectMatchingAndroidApp(
+        from items: [[String: Any]],
+        bundleIdentifier: String?,
+        baseURL: String
+    ) -> LatestAppInfo? {
+        let targetID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let targetID, !targetID.isEmpty {
+            if let exact = items.first(where: { item in
+                isAndroidBuildItem(item)
+                    && (item["buildIdentifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == targetID
+            }), let info = makeLatestAppInfo(from: exact, baseURL: baseURL) {
+                return info
+            }
+            if let untyped = items.first(where: { item in
+                item["buildType"] == nil
+                    && (item["buildIdentifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == targetID
+            }), let info = makeLatestAppInfo(from: untyped, baseURL: baseURL) {
+                return info
+            }
+            return nil
+        }
+        if let firstAndroid = items.first(where: { isAndroidBuildItem($0) }),
+           let info = makeLatestAppInfo(from: firstAndroid, baseURL: baseURL) {
+            return info
+        }
+        return items.first.flatMap { makeLatestAppInfo(from: $0, baseURL: baseURL) }
+    }
+
+    /// 查询蒲公英账号下匹配当前 Android 包名的最新安装包页面链接。
+    static func fetchLatestAppPage(
+        apiKey rawKey: String,
+        bundleIdentifier: String?,
+        completion: @escaping (Result<LatestAppInfo, Error>) -> Void
+    ) {
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            completion(.failure(PgyerError.missingAPIKey))
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let baseURL = selectAvailableBaseURL()
+            guard let url = URL(string: "\(baseURL)/apiv2/app/listMy") else {
+                DispatchQueue.main.async { completion(.failure(PgyerError.invalidResponse(baseURL))) }
+                return
+            }
+            var fallbackFirstAndroid: LatestAppInfo?
+            for page in 1...5 {
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 15
+                req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+                req.httpBody = formEncodedBody([("_api_key", key), ("page", String(page))])
+
+                let sem = DispatchSemaphore(value: 0)
+                var pageJSON: [String: Any]?
+                var pageError: Error?
+                let task = URLSession.shared.dataTask(with: req) { data, _, error in
+                    defer { sem.signal() }
+                    if let error {
+                        pageError = PgyerError.networkError(error.localizedDescription)
+                        return
+                    }
+                    guard let data,
+                          let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                        pageError = PgyerError.invalidResponse("listMy returned invalid JSON")
+                        return
+                    }
+                    pageJSON = json
+                }
+                task.resume()
+                sem.wait()
+
+                if let pageError {
+                    DispatchQueue.main.async { completion(.failure(pageError)) }
+                    return
+                }
+                guard let json = pageJSON else { break }
+                let code = intValue(json["code"]) ?? -1
+                guard code == 0 else {
+                    let msg = (json["message"] as? String) ?? L("获取蒲公英应用列表失败。", "Failed to fetch Pgyer app list.")
+                    DispatchQueue.main.async { completion(.failure(PgyerError.apiError(code: code, message: msg))) }
+                    return
+                }
+                let dataDict = json["data"] as? [String: Any]
+                let items = dataDict?["list"] as? [[String: Any]] ?? []
+                if items.isEmpty { break }
+                if fallbackFirstAndroid == nil {
+                    fallbackFirstAndroid = selectMatchingAndroidApp(from: items, bundleIdentifier: nil, baseURL: baseURL)
+                }
+                if let matched = selectMatchingAndroidApp(from: items, bundleIdentifier: bundleIdentifier, baseURL: baseURL) {
+                    DispatchQueue.main.async { completion(.success(matched)) }
+                    return
+                }
+                if let pageCount = intValue(dataDict?["pageCount"]), page >= pageCount {
+                    break
+                }
+            }
+            if let bundleIdentifier, !bundleIdentifier.isEmpty {
+                let detail = L(
+                    "未在蒲公英账号下找到包名为 \(bundleIdentifier) 的 Android 应用。",
+                    "No Android app with package \(bundleIdentifier) was found in your Pgyer account."
+                )
+                DispatchQueue.main.async { completion(.failure(PgyerError.apiError(code: 404, message: detail))) }
+            } else if let fallback = fallbackFirstAndroid {
+                DispatchQueue.main.async { completion(.success(fallback)) }
+            } else {
+                let detail = L("蒲公英账号下暂无已上传的应用。", "No uploaded apps were found in your Pgyer account.")
+                DispatchQueue.main.async { completion(.failure(PgyerError.apiError(code: 404, message: detail))) }
+            }
+        }
+    }
+
     static func runUnitSelfTest() -> Bool {
+        let sampleItems: [[String: Any]] = [
+            [
+                "buildType": "1",
+                "buildIdentifier": "com.example.demo",
+                "buildShortcutUrl": "demo-ios",
+                "buildName": "Demo iOS",
+            ],
+            [
+                "buildType": "1",
+                "buildIdentifier": "com.example.iosonly",
+                "buildShortcutUrl": "only-ios",
+                "buildName": "iOS Only",
+            ],
+            [
+                "buildType": "2",
+                "buildIdentifier": "com.example.other",
+                "buildShortcutUrl": "other-apk",
+                "buildName": "Other Android",
+            ],
+            [
+                "buildType": "2",
+                "buildIdentifier": "com.example.demo",
+                "buildShortcutUrl": "demo-apk",
+                "buildName": "Demo Android",
+                "buildVersion": "2.1.0",
+                "buildBuildVersion": "42",
+            ],
+        ]
         guard let apk = packageSpec(for: URL(fileURLWithPath: "/tmp/app-debug.apk")),
               apk.buildType == "android",
               apk.mimeType == "application/vnd.android.package-archive",
@@ -620,7 +799,12 @@ final class PgyerClient {
               ipa.buildType == "ios",
               packageSpec(for: URL(fileURLWithPath: "/tmp/readme.txt")) == nil,
               PgyerKeychain.masked("1234567890abcdef") == "••••cdef",
-              PgyerKeychain.masked("abc") == "••••" else {
+              PgyerKeychain.masked("abc") == "••••",
+              let matched = selectMatchingAndroidApp(from: sampleItems, bundleIdentifier: "com.example.demo", baseURL: "https://example.invalid"),
+              matched.appPageURL.absoluteString == "https://example.invalid/demo-apk",
+              matched.buildVersion == "2.1.0",
+              matched.buildBuildVersion == "42",
+              selectMatchingAndroidApp(from: sampleItems, bundleIdentifier: "com.example.iosonly", baseURL: "https://example.invalid") == nil else {
             return false
         }
         return true
@@ -700,6 +884,8 @@ final class PgyerUploadController {
 
     private var selectedFileURL: URL?
     private var lastResultURL: URL?
+    private var isFetchingLatestApp = false
+    private weak var latestPageButton: ActionButton?
 
     private let fileLabel = UI.label(L("拖入 .apk / .hap / .ipa，或点击右侧选择安装包", "Drop .apk / .hap / .ipa here or choose a file"), size: 12.5, color: .secondaryLabelColor)
     private let descField = NSTextField()
@@ -779,20 +965,38 @@ final class PgyerUploadController {
             guard let url = self?.lastResultURL else { return }
             NSWorkspace.shared.open(url)
         }
-        resultRow.addArrangedSubview(IconBadge(symbol: "checkmark.circle.fill", tint: .systemGreen, size: 22))
-        resultRow.addArrangedSubview(resultLinkLabel)
-        resultRow.addArrangedSubview(UI.spacer())
-        resultRow.addArrangedSubview(copyLinkBtn)
-        resultRow.addArrangedSubview(openLinkBtn)
-        resultRow.isHidden = true
+        if resultRow.arrangedSubviews.isEmpty {
+            resultRow.addArrangedSubview(IconBadge(symbol: "checkmark.circle.fill", tint: .systemGreen, size: 22))
+            resultRow.addArrangedSubview(resultLinkLabel)
+            resultRow.addArrangedSubview(UI.spacer())
+            resultRow.addArrangedSubview(copyLinkBtn)
+            resultRow.addArrangedSubview(openLinkBtn)
+        }
+        resultRow.isHidden = (lastResultURL == nil)
         card.addFullWidth(resultRow)
 
         card.addFullWidth(UI.separator())
 
+        let latestTitle: String
+        if let projectName = androidProjectDisplayName(), !projectName.isEmpty {
+            latestTitle = L("\(projectName) 最新包", "\(projectName) Latest")
+        } else {
+            latestTitle = L("最新安装包", "Latest Build")
+        }
+        let latestAppBtn = ActionButton(latestTitle, symbol: "arrow.up.right.square") { [weak self] in
+            self?.openLatestPgyerAppPage()
+        }
+        latestAppBtn.toolTip = L(
+            "在浏览器中打开当前 Android 项目在蒲公英的最新安装包页面",
+            "Open the latest Pgyer page for the current Android project in your browser"
+        )
+        latestAppBtn.isEnabled = !isFetchingLatestApp
+        latestPageButton = latestAppBtn
+
         let uploadBtn = ActionButton(L("上传到蒲公英", "Upload to Pgyer"), symbol: "icloud.and.arrow.up.fill", style: .prominent) { [weak self] in
             self?.startUploadFromUI()
         }
-        card.addFullWidth(UI.hstack([UI.spacer(), uploadBtn]))
+        card.addFullWidth(UI.hstack([UI.spacer(), latestAppBtn, uploadBtn], spacing: 8))
         return card
     }
 
@@ -809,6 +1013,67 @@ final class PgyerUploadController {
     func uploadPackage(at url: URL) {
         setSelectedFile(url)
         startUploadFromUI()
+    }
+
+    private func androidProjectDisplayName() -> String? {
+        if let profileName = ProjectStore.selectedProfile(for: .android)?.name,
+           !profileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return profileName
+        }
+        if let path = ToolboxConfig.value("AndroidProject"), !path.isEmpty {
+            return URL(fileURLWithPath: (path as NSString).expandingTildeInPath).lastPathComponent
+        }
+        return nil
+    }
+
+    private func openLatestPgyerAppPage() {
+        if let configured = ToolboxConfig.value("PgyerAndroidAppURL"),
+           let url = URL(string: configured),
+           let scheme = url.scheme?.lowercased(),
+           scheme == "https" || scheme == "http" {
+            NSWorkspace.shared.open(url)
+            return
+        }
+        guard let apiKey = PgyerKeychain.loadAPIKey() else {
+            promptForAPIKey { [weak self] in
+                self?.openLatestPgyerAppPage()
+            }
+            return
+        }
+        guard !isFetchingLatestApp else { return }
+        isFetchingLatestApp = true
+        latestPageButton?.isEnabled = false
+
+        let profilePkg = ProjectStore.selectedProfile(for: .android)?.packageName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let bundleID = (profilePkg?.isEmpty == false ? profilePkg : nil) ?? ToolboxConfig.package(android: true)
+        ToastCenter.shared.show(L("正在查询蒲公英最新安装包…", "Fetching latest Pgyer build…"), style: .info)
+
+        PgyerClient.fetchLatestAppPage(apiKey: apiKey, bundleIdentifier: bundleID) { [weak self] result in
+            guard let self else { return }
+            self.isFetchingLatestApp = false
+            self.latestPageButton?.isEnabled = true
+            switch result {
+            case .success(let info):
+                self.lastResultURL = info.appPageURL
+                self.resultLinkLabel.stringValue = info.appPageURL.absoluteString
+                self.resultRow.isHidden = false
+                NSWorkspace.shared.open(info.appPageURL)
+                let versionText: String = {
+                    guard let ver = info.buildVersion, !ver.isEmpty else { return info.appPageURL.absoluteString }
+                    let buildNo = info.buildBuildVersion.map { " (build \($0))" } ?? ""
+                    let name = info.buildName.map { "\($0) " } ?? ""
+                    return "\(name)v\(ver)\(buildNo) · \(info.appPageURL.absoluteString)"
+                }()
+                ToastCenter.shared.show(
+                    L("已打开蒲公英最新包页面", "Opened latest Pgyer build"),
+                    detail: versionText,
+                    style: .success
+                )
+            case .failure(let error):
+                self.alertHandler(L("获取蒲公英最新包失败", "Failed to locate latest Pgyer build"), error.localizedDescription)
+            }
+        }
     }
 
     private func pickPackageFile() {
