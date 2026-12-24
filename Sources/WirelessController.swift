@@ -727,6 +727,19 @@ enum WirelessManager {
         return hints.contains { lowered.contains($0) }
     }
 
+    static func isHarmonyConnectSuccess(status: Int32, output: String) -> Bool {
+        guard status == 0 else { return false }
+        let text = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowered = text.lowercased()
+        if lowered.contains("[fail]") || lowered.contains("fail") {
+            return false
+        }
+        return text.isEmpty
+            || lowered.contains("connect ok")
+            || lowered.contains("already connected")
+            || lowered.contains("target is connected")
+    }
+
     private static func connectAttempt(
         platform: Device.Platform,
         endpoint: String,
@@ -814,11 +827,7 @@ enum WirelessManager {
             }
             let result = WirelessLog.runCommand(Paths.hdc, ["tconn", endpoint], timeout: 6.0, session: session)
             let text = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
-            let lowered = text.lowercased()
-            let ok = result.status == 0
-                && !lowered.contains("[fail]")
-                && !lowered.contains("fail")
-                && (lowered.contains("connect ok") || lowered.contains("already connected") || text.isEmpty)
+            let ok = isHarmonyConnectSuccess(status: result.status, output: text)
             if ok {
                 let targetsOut = WirelessLog.runCommand(Paths.hdc, ["list", "targets", "-v"], timeout: 3.0, session: session).output
                 let parsedState = harmonyTargetState(for: endpoint, in: targetsOut)

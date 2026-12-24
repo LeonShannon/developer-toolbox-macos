@@ -2459,6 +2459,10 @@ final class Toolbox: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuIt
               WirelessManager.splitHostPort("192.168.1.13") == nil,
               WirelessManager.isLocalNetworkBlockError("failed to connect to '192.168.1.13:5555': No route to host"),
               !WirelessManager.isLocalNetworkBlockError("Connection refused"),
+              WirelessManager.isHarmonyConnectSuccess(status: 0, output: "Connect OK"),
+              WirelessManager.isHarmonyConnectSuccess(status: 0, output: "[Info]Target is connected, repeat operation"),
+              !WirelessManager.isHarmonyConnectSuccess(status: 0, output: "[Fail]Connect failed"),
+              !WirelessManager.isHarmonyConnectSuccess(status: 124, output: "命令执行超时（>6s）"),
               WirelessLog.runUnitSelfTest(),
               AppLog.runUnitSelfTest() else {
             print("无线设备解析自检失败")
