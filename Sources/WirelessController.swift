@@ -262,26 +262,26 @@ enum WirelessManager {
         }
     }
 
+    private static let devRegex = try! NSRegularExpression(pattern: #"\bdev\s+([^\s]+)"#)
+    private static let srcRegex = try! NSRegularExpression(pattern: #"\bsrc\s+(\d{1,3}(?:\.\d{1,3}){3})\b"#)
+    private static let inetRegex = try! NSRegularExpression(pattern: #"\binet\s+(?:addr:)?(\d{1,3}(?:\.\d{1,3}){3})(?:/\d+)?\b"#)
+    private static let ipAddrHeaderRegex = try! NSRegularExpression(pattern: #"^\d+:\s+([^:@\s]+)"#)
+    private static let ifconfigHeaderRegex = try! NSRegularExpression(pattern: #"^([A-Za-z][A-Za-z0-9._-]*)(?::\s+flags=|\s+Link encap:)"#)
+    private static let plainIPRegex = try! NSRegularExpression(pattern: #"^\d{1,3}(?:\.\d{1,3}){3}$"#)
+
     /// 从 `ip route` / `ip addr` / `ifconfig` / `getprop` 输出中提取候选局域网 IPv4（自动过滤 VPN/蜂窝/虚拟网卡并按置信度排序）。
     static func parseIPv4Candidates(from output: String) -> [String] {
         var scored: [(ip: String, score: Int, order: Int)] = []
         var order = 0
         var currentInterface: String?
 
-        let devRegex = try? NSRegularExpression(pattern: #"\bdev\s+([^\s]+)"#)
-        let srcRegex = try? NSRegularExpression(pattern: #"\bsrc\s+(\d{1,3}(?:\.\d{1,3}){3})\b"#)
-        let inetRegex = try? NSRegularExpression(pattern: #"\binet\s+(?:addr:)?(\d{1,3}(?:\.\d{1,3}){3})(?:/\d+)?\b"#)
-        let ipAddrHeaderRegex = try? NSRegularExpression(pattern: #"^\d+:\s+([^:@\s]+)"#)
-        let ifconfigHeaderRegex = try? NSRegularExpression(pattern: #"^([A-Za-z][A-Za-z0-9._-]*)(?::\s+flags=|\s+Link encap:)"#)
-        let plainIPRegex = try? NSRegularExpression(pattern: #"^\d{1,3}(?:\.\d{1,3}){3}$"#)
-
         func addCandidate(_ ip: String, iface: String?, sourceBonus: Int) {
-            guard isUsableLANIPv4(ip) else { return }
+            guard let octets = parseIPv4Octets(ip), isUsableLANOctets(octets) else { return }
             if let iface, isIgnoredInterface(iface) { return }
             var score = sourceBonus
             if let iface, isPreferredWiFiInterface(iface) { score += 40 }
-            if isPrivateRFC1918(ip) { score += 30 }
-            if ip.hasPrefix("192.168.") { score += 10 }
+            if isPrivateRFC1918Octets(octets) { score += 30 }
+            if octets.0 == 192 && octets.1 == 168 { score += 10 }
             scored.append((ip: ip, score: score, order: order))
             order += 1
         }
@@ -289,34 +289,34 @@ enum WirelessManager {
         for rawLine in output.split(whereSeparator: \.isNewline) {
             let line = String(rawLine).trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty else { continue }
-            let nsRange = NSRange(line.startIndex..., in: line)
+            let nsRange = NSRange(location: 0, length: line.utf16.count)
 
-            if let match = ipAddrHeaderRegex?.firstMatch(in: line, range: nsRange),
+            if let match = Self.ipAddrHeaderRegex.firstMatch(in: line, range: nsRange),
                let r = Range(match.range(at: 1), in: line) {
                 currentInterface = String(line[r])
                 continue
             }
-            if let match = ifconfigHeaderRegex?.firstMatch(in: line, range: nsRange),
+            if let match = Self.ifconfigHeaderRegex.firstMatch(in: line, range: nsRange),
                let r = Range(match.range(at: 1), in: line) {
                 currentInterface = String(line[r])
                 continue
             }
-            if let srcMatch = srcRegex?.firstMatch(in: line, range: nsRange),
+            if let srcMatch = Self.srcRegex.firstMatch(in: line, range: nsRange),
                let ipRange = Range(srcMatch.range(at: 1), in: line) {
                 var iface: String?
-                if let devMatch = devRegex?.firstMatch(in: line, range: nsRange),
+                if let devMatch = Self.devRegex.firstMatch(in: line, range: nsRange),
                    let devRange = Range(devMatch.range(at: 1), in: line) {
                     iface = String(line[devRange])
                 }
                 addCandidate(String(line[ipRange]), iface: iface, sourceBonus: 20)
                 continue
             }
-            if let inetMatch = inetRegex?.firstMatch(in: line, range: nsRange),
+            if let inetMatch = Self.inetRegex.firstMatch(in: line, range: nsRange),
                let ipRange = Range(inetMatch.range(at: 1), in: line) {
                 addCandidate(String(line[ipRange]), iface: currentInterface, sourceBonus: 15)
                 continue
             }
-            if plainIPRegex?.firstMatch(in: line, range: nsRange) != nil {
+            if Self.plainIPRegex.firstMatch(in: line, range: nsRange) != nil {
                 addCandidate(line, iface: nil, sourceBonus: 5)
             }
         }
@@ -371,20 +371,56 @@ enum WirelessManager {
         return score
     }
 
+    @inline(__always)
+    private static func parseIPv4Octets(_ ip: String) -> (UInt8, UInt8, UInt8, UInt8)? {
+        var o0: UInt8 = 0, o1: UInt8 = 0, o2: UInt8 = 0, o3: UInt8 = 0
+        var part = 0
+        var value = 0
+        var digits = 0
+        for byte in ip.utf8 {
+            if byte == 46 { // '.'
+                guard digits > 0, part < 3 else { return nil }
+                switch part {
+                case 0: o0 = UInt8(value)
+                case 1: o1 = UInt8(value)
+                default: o2 = UInt8(value)
+                }
+                part += 1
+                value = 0
+                digits = 0
+            } else if byte >= 48 && byte <= 57 {
+                value = value * 10 + Int(byte - 48)
+                if value > 255 { return nil }
+                digits += 1
+            } else {
+                return nil
+            }
+        }
+        guard part == 3, digits > 0 else { return nil }
+        o3 = UInt8(value)
+        return (o0, o1, o2, o3)
+    }
+
+    @inline(__always)
+    private static func isPrivateRFC1918Octets(_ o: (UInt8, UInt8, UInt8, UInt8)) -> Bool {
+        o.0 == 10 || (o.0 == 172 && o.1 >= 16 && o.1 <= 31) || (o.0 == 192 && o.1 == 168)
+    }
+
+    @inline(__always)
+    private static func isUsableLANOctets(_ o: (UInt8, UInt8, UInt8, UInt8)) -> Bool {
+        if o.0 == 127 || o.0 == 0 { return false }
+        if o.0 == 169 && o.1 == 254 { return false }
+        return true
+    }
+
     static func isSameSlash24Subnet(_ ipA: String, _ ipB: String) -> Bool {
-        let a = ipA.split(separator: ".")
-        let b = ipB.split(separator: ".")
-        guard a.count == 4, b.count == 4 else { return false }
-        return a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+        guard let a = parseIPv4Octets(ipA), let b = parseIPv4Octets(ipB) else { return false }
+        return a.0 == b.0 && a.1 == b.1 && a.2 == b.2
     }
 
     static func isPrivateRFC1918(_ ip: String) -> Bool {
-        let octets = ip.split(separator: ".").compactMap { Int($0) }
-        guard octets.count == 4 else { return false }
-        if octets[0] == 10 { return true }
-        if octets[0] == 172 && (16...31).contains(octets[1]) { return true }
-        if octets[0] == 192 && octets[1] == 168 { return true }
-        return false
+        guard let o = parseIPv4Octets(ip) else { return false }
+        return isPrivateRFC1918Octets(o)
     }
 
     private static func isIgnoredInterface(_ name: String) -> Bool {
@@ -398,11 +434,8 @@ enum WirelessManager {
     }
 
     private static func isUsableLANIPv4(_ ip: String) -> Bool {
-        let octets = ip.split(separator: ".").compactMap { Int($0) }
-        guard octets.count == 4, octets.allSatisfy({ (0...255).contains($0) }) else { return false }
-        if octets[0] == 127 || octets[0] == 0 { return false }
-        if octets[0] == 169 && octets[1] == 254 { return false }
-        return true
+        guard let o = parseIPv4Octets(ip) else { return false }
+        return isUsableLANOctets(o)
     }
 
     /// 零子进程毫秒级读取 Mac 本机活动局域网 IPv4（优先 en0/en1 与 RFC1918）。
