@@ -15,6 +15,27 @@ format_ms() {
   /usr/bin/awk -v ms="$ms" 'BEGIN { printf "%.1fs", ms / 1000.0 }'
 }
 
+file_mtime() {
+  /usr/bin/stat -f '%m' "$1" 2>/dev/null || echo 0
+}
+
+artifact_mtime() {
+  local meta="$1"
+  [ -f "$meta" ] || { echo 0; return; }
+  local apk_name apk_path m_mtime a_mtime
+  apk_name=$(/usr/bin/plutil -extract elements.0.outputFile raw -o - "$meta" 2>/dev/null || true)
+  [ -n "$apk_name" ] || { echo 0; return; }
+  apk_path="$(dirname -- "$meta")/$apk_name"
+  [ -f "$apk_path" ] || { echo 0; return; }
+  m_mtime=$(file_mtime "$meta")
+  a_mtime=$(file_mtime "$apk_path")
+  if [ "$a_mtime" -gt "$m_mtime" ]; then
+    echo "$a_mtime"
+  else
+    echo "$m_mtime"
+  fi
+}
+
 build_mode=debug
 if [[ "${1:-}" == --release ]]; then
   build_mode=release
@@ -107,7 +128,8 @@ task=$(toolbox_require "Android${profile}Task")
 metadata=$(toolbox_require "Android${profile}Metadata")
 
 t_build_start=$(now_ms)
-gradle_args=("$task")
+build_start_sec=$((t_build_start / 1000))
+gradle_args=("$task" --parallel --build-cache)
 if [[ "$build_mode" == release ]]; then
   if [[ -n "${ANDROID_RELEASE_JVMARGS:-}" ]]; then
     # 显式指定自定义堆参数时使用独立非驻留进程，避免派生第二个常驻 Daemon。
@@ -116,8 +138,11 @@ if [[ "$build_mode" == release ]]; then
     gradle_args+=(--no-daemon)
   fi
 else
-  # Debug 模式启用并行与构建缓存；安装到真机时按目标设备 ABI 定向打包以大幅提速。
-  gradle_args+=(--parallel --build-cache)
+  # Debug 模式安装到真机时按目标设备 ABI 定向打包；仅打包时可通过 ANDROID_DEBUG_PACKAGE_ABI 指定单架构提速。
+  if [[ -z "$device_abi" && "${ANDROID_DISABLE_ABI_INJECTION:-0}" != "1" && -n "${ANDROID_DEBUG_PACKAGE_ABI:-}" ]]; then
+    device_abi="$ANDROID_DEBUG_PACKAGE_ABI"
+    echo "定向架构加速（仅打包）：仅打包指定 ABI ($device_abi)"
+  fi
   if [[ -n "$device_abi" ]]; then
     gradle_args+=("-Pandroid.injected.build.abi=$device_abi")
   fi
@@ -126,14 +151,39 @@ fi
 t_build_end=$(now_ms)
 build_ms=$((t_build_end - t_build_start))
 
-metadata="$project/$metadata"
+outputs_metadata="$project/$metadata"
+intermediates_metadata="$outputs_metadata"
+if [[ "$outputs_metadata" == *"/outputs/apk/"* ]]; then
+  intermediates_metadata="${outputs_metadata/\/outputs\/apk\///intermediates/apk/}"
+fi
+
+selected_metadata="$outputs_metadata"
+if [[ -n "$device_abi" && "$intermediates_metadata" != "$outputs_metadata" ]]; then
+  # AGP 传入 -Pandroid.injected.build.abi 时会将 APK 与 output-metadata.json 输出到 intermediates/apk/ 而非 outputs/apk/。
+  inter_mtime=$(artifact_mtime "$intermediates_metadata")
+  out_mtime=$(artifact_mtime "$outputs_metadata")
+  if [ "$inter_mtime" -ge "$build_start_sec" ] && [ "$inter_mtime" -ge "$out_mtime" ]; then
+    selected_metadata="$intermediates_metadata"
+  elif [ "$out_mtime" -ge "$build_start_sec" ]; then
+    selected_metadata="$outputs_metadata"
+  elif [ "$inter_mtime" -gt 0 ]; then
+    selected_metadata="$intermediates_metadata"
+  fi
+fi
+metadata="$selected_metadata"
+
 [ -f "$metadata" ] || { echo "找不到构建元数据：$metadata"; exit 1; }
 apk_count=$(/usr/bin/plutil -extract elements raw -o - "$metadata" 2>/dev/null || echo 0)
 [ "$apk_count" = "1" ] || { echo "APK 数量不是一个（实际：$apk_count），请检查构建产物"; exit 1; }
 apk_file=$(/usr/bin/plutil -extract elements.0.outputFile raw -o - "$metadata")
 apk="$(dirname -- "$metadata")/$apk_file"
 [ -f "$apk" ] || { echo "找不到 APK：$apk"; exit 1; }
-echo "打包完成：$apk"
+apk_mtime=$(file_mtime "$apk")
+apk_mtime_fmt=$(/usr/bin/stat -f '%Sm' -t '%Y-%m-%d %H:%M:%S' "$apk" 2>/dev/null || true)
+echo "打包完成：$apk${apk_mtime_fmt:+（产物时间：$apk_mtime_fmt）}"
+if [ "$apk_mtime" -lt "$build_start_sec" ]; then
+  echo "提示：APK 修改时间早于本次构建（通常为 Gradle UP-TO-DATE 复用缓存），请确认改动已生效。"
+fi
 if [[ "$choice" = 1 ]]; then
   echo "[阶段耗时] 编译 $(format_ms "$build_ms")"
   open -R "$apk"

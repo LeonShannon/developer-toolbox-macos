@@ -4,7 +4,8 @@ import Foundation
 final class BuildReaper {
     private static let enabledKey = "autoReapBuildDaemons"
     private static let debugMinutesKey = "debugReapIdleMinutes"
-    static let debugMinuteOptions = [10, 15, 30]
+    static let debugMinuteOptions = [10, 15, 30, 60]
+    static let defaultDebugIdleMinutes = 30
     static let releaseDelaySeconds = 3 * 60
     static let busyRetryDelaySeconds = 5 * 60
 
@@ -28,10 +29,10 @@ final class BuildReaper {
     static var debugIdleMinutes: Int {
         get {
             let stored = UserDefaults.standard.integer(forKey: debugMinutesKey)
-            return debugMinuteOptions.contains(stored) ? stored : 15
+            return debugMinuteOptions.contains(stored) ? stored : defaultDebugIdleMinutes
         }
         set {
-            let valid = debugMinuteOptions.contains(newValue) ? newValue : 15
+            let valid = debugMinuteOptions.contains(newValue) ? newValue : defaultDebugIdleMinutes
             UserDefaults.standard.set(valid, forKey: debugMinutesKey)
         }
     }
@@ -71,6 +72,7 @@ final class BuildReaper {
         let expanded = (projectPath as NSString).expandingTildeInPath
         guard !expanded.isEmpty else { return }
         let delay = Self.delaySeconds(isRelease: isRelease, debugIdleMinutes: Self.debugIdleMinutes)
+        AppLog.write("scheduled idle reap: platform=\(platform.rawValue) release=\(isRelease) delay=\(delay)s", category: .reaper)
         schedule(platform: platform, projectPath: expanded, afterSeconds: delay)
     }
 
@@ -129,8 +131,10 @@ final class BuildReaper {
 
         switch outcome {
         case .busy:
+            AppLog.write("reap deferred (daemon busy): platform=\(platform.rawValue) retryIn=\(Self.busyRetryDelaySeconds)s", category: .reaper)
             schedule(platform: platform, projectPath: projectPath, afterSeconds: Self.busyRetryDelaySeconds)
         case .stopped(let summary):
+            AppLog.write("reap completed: platform=\(platform.rawValue) summary=\(summary)", category: .reaper)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.onIdleTrim()

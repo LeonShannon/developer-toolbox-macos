@@ -153,6 +153,15 @@ enum BuildHistoryStore {
         try Data(payload.utf8).write(to: fileURL, options: .atomic)
     }
 
+    static func median(of sorted: [Double]) -> Double {
+        guard !sorted.isEmpty else { return 0 }
+        let mid = sorted.count / 2
+        if sorted.count % 2 == 1 {
+            return sorted[mid]
+        }
+        return (sorted[mid - 1] + sorted[mid]) / 2.0
+    }
+
     private static func phaseSummary(for records: [Record]) -> String? {
         let builds = records.compactMap(\.buildSeconds)
         let installs = records.compactMap(\.installSeconds)
@@ -220,7 +229,7 @@ enum BuildHistoryStore {
                 let avg = durations.reduce(0, +) / Double(durations.count)
                 let minVal = durations.first ?? 0
                 let maxVal = durations.last ?? 0
-                let p50 = durations[durations.count / 2]
+                let p50 = median(of: durations)
                 let phaseText = phaseSummary(for: succeeded).map { " | \($0)" } ?? ""
                 lines.append(
                     "  • \(platformLabel) \(modeLabel)（\(actionLabel)）：\(succeeded.count)/\(group.count) 成功 | " +
@@ -285,7 +294,7 @@ enum BuildHistoryStore {
                 continue
             }
             let avg = durations.reduce(0, +) / Double(durations.count)
-            let p50 = durations[durations.count / 2]
+            let p50 = median(of: durations)
             let minVal = durations.first ?? 0
             let maxVal = durations.last ?? 0
             let phaseText = phaseSummary(for: succeeded) ?? "-"
@@ -297,7 +306,7 @@ enum BuildHistoryStore {
             let installs = succeeded.compactMap(\.installSeconds)
             if !installs.isEmpty {
                 let avgInstall = installs.reduce(0, +) / Double(installs.count)
-                if avg > 0 && avgInstall / avg >= 0.30 {
+                if avg > 0 && avgInstall >= 6.0 && avgInstall / avg >= 0.30 {
                     hints.append("\(label)：安装阶段平均占总耗时 \(Int((avgInstall / avg * 100).rounded()))%（\(formatDuration(avgInstall))），可重点排查包体积、USB/Wi-Fi 带宽或定向 ABI 注入。")
                 }
             }
@@ -424,7 +433,9 @@ enum BuildHistoryStore {
             }
             let summary = formatSummary(from: fileURL, now: now)
             let aiReport = formatAITuningReport(from: fileURL, now: now)
-            guard summary.contains("Android Debug"),
+            guard abs(median(of: [2.0, 9.0]) - 5.5) < 0.001,
+                  abs(median(of: [2.0, 5.0, 9.0]) - 5.0) < 0.001,
+                  summary.contains("Android Debug"),
                   summary.contains("鸿蒙 Debug"),
                   summary.contains("20.5s"),
                   summary.contains("7.3s"),
