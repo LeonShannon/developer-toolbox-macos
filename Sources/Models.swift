@@ -400,7 +400,7 @@ enum Tool: String, CaseIterable {
         case .harmony: L("打包鸿蒙 HAP / APP", "Build HarmonyOS HAP / APP")
         case .gradleCleanup: L("预览 Gradle 全局构建缓存，确认后移到废纸篓", "Preview Gradle global build cache and move to Trash after confirmation")
         case .cleanup: L("扫描已配置项目中可重建的构建目录（受 Git 忽略校验保护），确认后移到废纸篓", "Scan rebuildable build directories (protected by Git ignore checks) and move to Trash")
-        case .spaceCleanup: L("扫描遥测队列、spec 产物、回归批次（保留 mapping）与 hvigor 缓存，并逐类说明影响", "Scan telemetry queues, spec outputs, regression batches (keeping mappings), and hvigor caches with impact details")
+        case .spaceCleanup: L("扫描遥测队列、spec 产物与超期回归批次（保留 mapping，不影响构建），并逐类说明影响", "Scan telemetry queues, spec outputs, and old regression batches (keeping mappings, zero build impact)")
         case .screenshot: L("截取 Android 或鸿蒙手机的当前屏幕，自动复制到剪贴板", "Capture the connected Android or HarmonyOS screen straight to clipboard")
         case .uploadSymbol: L("将指定版本的 mapping 上传到 Bugly", "Upload mapping files for a release version to Bugly")
         }
@@ -462,7 +462,7 @@ enum Tool: String, CaseIterable {
 // MARK: - 页面
 
 enum Page: Int, CaseIterable {
-    case build, logs, cleanup, upload, settings, cacheCleanup
+    case build, logs, cleanup, upload, settings
     case wireless, health
 
     var title: String {
@@ -471,9 +471,8 @@ enum Page: Int, CaseIterable {
         case .logs: "设备日志"
         case .wireless: "无线设备"
         case .health: "健康助手"
-        case .cleanup: "清理构建产物"
-        case .cacheCleanup: "清理缓存"
-        case .upload: "上传符号"
+        case .cleanup: "空间与缓存清理"
+        case .upload: "上传发布"
         case .settings: "设置"
         }
     }
@@ -483,9 +482,8 @@ enum Page: Int, CaseIterable {
         .logs: "Device Logs",
         .wireless: "Wireless Devices",
         .health: "Wellness",
-        .cleanup: "Build Artifacts",
-        .cacheCleanup: "Cache Cleanup",
-        .upload: "Upload Symbols",
+        .cleanup: "Space & Cache Cleanup",
+        .upload: "Upload & Release",
         .settings: "Settings",
     ]
 
@@ -499,9 +497,8 @@ enum Page: Int, CaseIterable {
         case .logs: "实时查看 logcat / hilog，支持组合筛选与收藏。"
         case .wireless: "扫描局域网无线调试设备，一键连接或将 USB 设备切换为无线模式。"
         case .health: "20-20-20 护眼、久坐起身减压与喝水打卡，贴合编码与构建节奏。"
-        case .cleanup: "释放磁盘空间，移动前会先列出清单等待确认。"
-        case .cacheCleanup: "查看可重建缓存的占用空间，确认后移到废纸篓。"
-        case .upload: "把混淆 mapping 上传到 Bugly，便于还原崩溃堆栈。"
+        case .cleanup: "按构建速度影响分级清理：日常安全项零构建劣化，冷构建缓存独立隔离，确认后移入废纸篓。"
+        case .upload: "将安装包上传到蒲公英，或把混淆 mapping 上传到 Bugly。"
         case .settings: "开发工具箱的偏好设置。"
         }
     }
@@ -511,9 +508,8 @@ enum Page: Int, CaseIterable {
         .logs: "Stream live logcat / hilog with combined filters and saved bookmarks.",
         .wireless: "Scan LAN wireless debugging devices, connect in one click, or switch USB devices to Wi-Fi.",
         .health: "20-20-20 eye rest, sciatica-friendly stand breaks, and hydration tracking tuned to your coding flow.",
-        .cleanup: "Reclaim disk space safely—directories are previewed before moving to Trash.",
-        .cacheCleanup: "Inspect rebuildable cache usage and move selected caches to Trash after confirmation.",
-        .upload: "Upload obfuscation mapping files to Bugly for crash symbolication.",
+        .cleanup: "Tiered cleanup by build impact: daily safe items preserve incremental builds; cold-build caches are isolated and moved to Trash after confirmation.",
+        .upload: "Upload app packages to Pgyer or obfuscation mapping files to Bugly.",
         .settings: "Preferences for Developer Toolbox.",
     ]
 
@@ -528,7 +524,6 @@ enum Page: Int, CaseIterable {
         case .wireless: "wifi"
         case .health: "heart.fill"
         case .cleanup: "trash.fill"
-        case .cacheCleanup: Tool.gradleCleanup.symbol
         case .upload: "arrow.up.doc.fill"
         case .settings: "gearshape.fill"
         }
@@ -541,7 +536,6 @@ enum Page: Int, CaseIterable {
         case .wireless: .systemBlue
         case .health: .systemPink
         case .cleanup: .systemOrange
-        case .cacheCleanup: Tool.gradleCleanup.tint
         case .upload: .systemTeal
         case .settings: .systemGray
         }
@@ -563,7 +557,7 @@ enum Page: Int, CaseIterable {
         ("构建与发布", [.build, .upload]),
         ("设备", [.logs, .wireless]),
         ("健康", [.health]),
-        ("维护", [.cleanup, .cacheCleanup, .settings]),
+        ("维护", [.cleanup, .settings]),
     ]
 }
 
@@ -712,23 +706,34 @@ enum ToolboxProcesses {
 enum Shell {
     private static let timeoutQueue = DispatchQueue(label: "com.developertoolbox.shell-timeout", qos: .utility)
 
-    /// 同步执行并返回标准输出；启动失败、超时或退出码非 0 时返回 nil。请在后台线程调用。
-    static func capture(_ url: URL, _ arguments: [String], timeout: TimeInterval? = nil) -> Data? {
+    /// 同步执行并返回标准输出；启动失败、超时、取消或退出码非 0（允许自定义可接受退出码）时返回 nil。请在后台线程调用。
+    static func capture(
+        _ url: URL,
+        _ arguments: [String],
+        timeout: TimeInterval? = nil,
+        stdinData: Data? = nil,
+        acceptableStatuses: Set<Int32> = [0],
+        cancelContext: ProcessRunner.NativeTaskContext? = nil
+    ) -> Data? {
+        if cancelContext?.isCancelled == true { return nil }
         let process = Process()
         let output = Pipe()
+        let inputPipe = stdinData != nil ? Pipe() : nil
         process.executableURL = url
         process.arguments = arguments
-        process.standardInput = FileHandle.nullDevice
+        process.standardInput = inputPipe ?? FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         guard (try? ToolboxProcesses.start(process)) != nil else { return nil }
 
         let stateLock = NSLock()
         var timedOut = false
+        var cancelled = false
         var exited = false
+        let pid = process.processIdentifier
+
         var timeoutWork: DispatchWorkItem?
         if let timeout, timeout > 0 {
-            let pid = process.processIdentifier
             let work = DispatchWorkItem {
                 stateLock.lock()
                 guard !exited else {
@@ -743,19 +748,45 @@ enum Shell {
             timeoutQueue.asyncAfter(deadline: .now() + timeout, execute: work)
         }
 
+        let cancelID = cancelContext?.addCancelHandler {
+            stateLock.lock()
+            guard !exited else {
+                stateLock.unlock()
+                return
+            }
+            cancelled = true
+            stateLock.unlock()
+            ToolboxProcesses.terminateTree(pid: pid, graceMilliseconds: 100)
+        }
+
+        if let stdinData, let writer = inputPipe?.fileHandleForWriting {
+            DispatchQueue.global(qos: .userInitiated).async {
+                try? writer.write(contentsOf: stdinData)
+                try? writer.close()
+            }
+        }
+
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         stateLock.lock()
         exited = true
         let didTimeout = timedOut
+        let didCancel = cancelled
         stateLock.unlock()
         timeoutWork?.cancel()
+        cancelContext?.removeCancelHandler(cancelID)
         ToolboxProcesses.finished(process)
-        return (!didTimeout && process.terminationStatus == 0) ? data : nil
+        return (!didTimeout && !didCancel && acceptableStatuses.contains(process.terminationStatus)) ? data : nil
     }
 
-    /// 同步执行并合并标准输出与错误输出，返回退出码与文本；支持可选超时保护。请在后台线程调用。
-    static func run(_ url: URL, _ arguments: [String], timeout: TimeInterval? = nil) -> (status: Int32, output: String) {
+    /// 同步执行并合并标准输出与错误输出，返回退出码与文本；支持超时与任务取消联动。请在后台线程调用。
+    static func run(
+        _ url: URL,
+        _ arguments: [String],
+        timeout: TimeInterval? = nil,
+        cancelContext: ProcessRunner.NativeTaskContext? = nil
+    ) -> (status: Int32, output: String) {
+        if cancelContext?.isCancelled == true { return (130, "任务已取消") }
         let process = Process()
         let pipe = Pipe()
         process.executableURL = url
@@ -771,10 +802,12 @@ enum Shell {
 
         let stateLock = NSLock()
         var timedOut = false
+        var cancelled = false
         var exited = false
+        let pid = process.processIdentifier
+
         var timeoutWork: DispatchWorkItem?
         if let timeout, timeout > 0 {
-            let pid = process.processIdentifier
             let work = DispatchWorkItem {
                 stateLock.lock()
                 guard !exited else {
@@ -789,14 +822,30 @@ enum Shell {
             timeoutQueue.asyncAfter(deadline: .now() + timeout, execute: work)
         }
 
+        let cancelID = cancelContext?.addCancelHandler {
+            stateLock.lock()
+            guard !exited else {
+                stateLock.unlock()
+                return
+            }
+            cancelled = true
+            stateLock.unlock()
+            ToolboxProcesses.terminateTree(pid: pid, graceMilliseconds: 100)
+        }
+
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         stateLock.lock()
         exited = true
         let didTimeout = timedOut
+        let didCancel = cancelled
         stateLock.unlock()
         timeoutWork?.cancel()
+        cancelContext?.removeCancelHandler(cancelID)
         ToolboxProcesses.finished(process)
+        if didCancel {
+            return (130, "任务已取消")
+        }
         if didTimeout {
             return (124, "命令执行超时（>\(Int(timeout ?? 0))s）")
         }

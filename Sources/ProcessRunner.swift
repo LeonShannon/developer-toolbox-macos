@@ -11,6 +11,7 @@ final class ProcessRunner {
     private let clearButton = ActionButton(L("清空输出", "Clear Output"), symbol: "eraser", style: .icon)
     private let latestButton = ActionButton(L("回到最新", "Latest"), symbol: "arrow.down")
     private let revealButton = ActionButton(L("在 Finder 中显示安装包", "Reveal Package in Finder"), symbol: "magnifyingglass")
+    private let uploadPgyerButton = ActionButton(L("上传到蒲公英", "Upload to Pgyer"), symbol: "icloud.and.arrow.up")
     private var packageExtension: String?
     private var packageURL: URL?
     private var firstMatchedRange: NSRange?
@@ -74,6 +75,7 @@ final class ProcessRunner {
         private var _cancelled = false
         private var confirmationSemaphore: DispatchSemaphore?
         private var confirmationResult = false
+        private var cancelHandlers: [UUID: () -> Void] = [:]
         private let emitter: (String, Bool) -> Void
         private let promptTrigger: (String) -> Void
 
@@ -88,14 +90,44 @@ final class ProcessRunner {
             return _cancelled
         }
 
+        /// 注册取消回调（用于立即终止正在运行的子进程）；若任务已取消则立刻执行并返回 nil。
+        func addCancelHandler(_ handler: @escaping () -> Void) -> UUID? {
+            lock.lock()
+            if _cancelled {
+                lock.unlock()
+                handler()
+                return nil
+            }
+            let id = UUID()
+            cancelHandlers[id] = handler
+            lock.unlock()
+            return id
+        }
+
+        func removeCancelHandler(_ id: UUID?) {
+            guard let id else { return }
+            lock.lock()
+            cancelHandlers.removeValue(forKey: id)
+            lock.unlock()
+        }
+
         func cancel() {
             lock.lock()
             _cancelled = true
             confirmationResult = false
             let sem = confirmationSemaphore
             confirmationSemaphore = nil
+            let handlers = Array(cancelHandlers.values)
+            cancelHandlers.removeAll()
             lock.unlock()
             sem?.signal()
+            if !handlers.isEmpty {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    for handler in handlers {
+                        handler()
+                    }
+                }
+            }
         }
 
         func resolveConfirmation(_ response: String?) {
@@ -173,6 +205,7 @@ final class ProcessRunner {
     var onStateChange: (() -> Void)?
     var onProcessFinished: ((Bool) -> Void)?
     var onAlert: ((String, String) -> Void)?
+    var onUploadToPgyer: ((URL) -> Void)?
     var onSelfTestCheck: (() -> Void)?
 
     var isRunning: Bool { activeProcess != nil || activeNativeTask != nil }
@@ -226,10 +259,22 @@ final class ProcessRunner {
             guard let self, let url = self.packageURL else { return }
             guard self.isPackageFile(url) else {
                 self.revealButton.isHidden = true
+                self.uploadPgyerButton.isHidden = true
                 self.onAlert?("安装包已移动或删除", url.path)
                 return
             }
             NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
+        uploadPgyerButton.isHidden = true
+        uploadPgyerButton.handler = { [weak self] in
+            guard let self, let url = self.packageURL else { return }
+            guard self.isPackageFile(url) else {
+                self.revealButton.isHidden = true
+                self.uploadPgyerButton.isHidden = true
+                self.onAlert?("安装包已移动或删除", url.path)
+                return
+            }
+            self.onUploadToPgyer?(url)
         }
         errorBanner.locate.handler = { [weak self] in
             guard let self, let range = self.firstErrorRange else { return }
@@ -237,7 +282,7 @@ final class ProcessRunner {
             self.outputView.scrollRangeToVisible(range)
             self.outputView.showFindIndicator(for: range)
         }
-        let header = UI.hstack([title, statusPill, UI.spacer(), revealButton, latestButton, stopButton, copyErrorsButton, copyOutputButton, clearButton], spacing: 8)
+        let header = UI.hstack([title, statusPill, UI.spacer(), uploadPgyerButton, revealButton, latestButton, stopButton, copyErrorsButton, copyOutputButton, clearButton], spacing: 8)
         card.addFullWidth(header)
 
         errorBanner.isHidden = true
@@ -347,9 +392,12 @@ final class ProcessRunner {
         statusPill.set(.running, "执行中 · \(name)")
         stopButton.isHidden = false
 
+        AppLog.write("task start: name=\(name) cmd=\(lastCommandLine) cwd=\(lastWorkingDirectory)", category: .runner)
+
         do {
             try ToolboxProcesses.start(process)
         } catch {
+            AppLog.write("task spawn failed: name=\(name) error=\(error.localizedDescription)", level: .error, category: .runner)
             didFail = true
             let message = "无法启动：\(error.localizedDescription)"
             matchedErrorCount = 1
@@ -422,8 +470,18 @@ final class ProcessRunner {
                     ? "\n执行结束（耗时 \(durationText)）。\n"
                     : "\n执行失败，退出码 \(process.terminationStatus)（耗时 \(durationText)）。\n"
                 self.appendOutput(summary, color: success ? .systemGreen : .systemRed, isError: !success)
-                self.revealButton.isHidden = !(success && self.packageURL.map(self.isPackageFile) == true)
+                let hasValidPackage = success && self.packageURL.map(self.isPackageFile) == true
+                self.revealButton.isHidden = !hasValidPackage
+                let canPgyer = hasValidPackage && self.packageURL.map { PgyerClient.supportedExtensions.contains($0.pathExtension.lowercased()) } == true
+                self.uploadPgyerButton.isHidden = !canPgyer
                 self.updateErrorIndicators()
+                let firstErr = success ? "" : (self.reportedErrorLines().first.map { " firstError=\(AppLog.compactOutput($0, maxLength: 240))" } ?? "")
+                let artifact = self.packageURL.map { " artifact=\($0.path)" } ?? ""
+                AppLog.write(
+                    "task finish: name=\(name) success=\(success) status=\(process.terminationStatus) elapsed=\(durationText) errors=\(self.reportedErrorCount)\(artifact)\(firstErr)",
+                    level: success ? .info : .error,
+                    category: .runner
+                )
                 self.statusPill.set(success ? .success : .failure, "\(success ? "已完成" : "执行失败") · \(name)")
                 self.stopButton.isHidden = true
                 self.activeProcess = nil
@@ -472,48 +530,76 @@ final class ProcessRunner {
             }
         )
         activeNativeTask = context
+        AppLog.write("native task start: name=\(name) cmd=\(commandLine)", category: .runner)
         startElapsedTimer(taskName: name)
         onStateChange?()
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let status = body(context)
             DispatchQueue.main.async {
-                guard let self else { return }
-                self.stopElapsedTimer()
-                self.flushPendingOutput()
-                self.confirmationRow.isHidden = true
-                self.slideToConfirm.reset()
-                let success = status == 0 && !context.isCancelled
-                self.lastExitCode = status
-                let elapsed = self.runStartedAt.map { max(0, Date().timeIntervalSince($0)) } ?? 0
-                self.lastDurationSeconds = elapsed
-                self.didFail = !success
-                if !success {
-                    self.highlightStderrRanges()
-                }
-                let durationText = BuildHistoryStore.formatDuration(elapsed)
-                let summary = success
-                    ? "\n执行结束（耗时 \(durationText)）。\n"
-                    : (context.isCancelled ? "\n任务已停止（耗时 \(durationText)）。\n" : "\n执行失败，退出码 \(status)（耗时 \(durationText)）。\n")
-                self.appendOutput(summary, color: success ? .systemGreen : .systemRed, isError: !success)
-                self.revealButton.isHidden = true
-                self.updateErrorIndicators()
-                self.statusPill.set(success ? .success : .failure, "\(success ? "已完成" : (context.isCancelled ? "已停止" : "执行失败")) · \(name)")
-                self.stopButton.isHidden = true
-                self.activeNativeTask = nil
-                self.isStopping = false
-                self.onStateChange?()
-                self.onProcessFinished?(success)
-                self.onSelfTestCheck?()
+                guard let self, self.runGeneration == generation, self.activeNativeTask === context else { return }
+                self.finishNativeTaskUI(name: name, status: status, cancelled: context.isCancelled, forced: false)
             }
         }
     }
 
+    private func finishNativeTaskUI(name: String, status: Int32, cancelled: Bool, forced: Bool) {
+        stopElapsedTimer()
+        flushPendingOutput()
+        confirmationRow.isHidden = true
+        slideToConfirm.reset()
+        let success = status == 0 && !cancelled
+        lastExitCode = status
+        let elapsed = runStartedAt.map { max(0, Date().timeIntervalSince($0)) } ?? 0
+        lastDurationSeconds = elapsed
+        didFail = !success
+        if !success {
+            highlightStderrRanges()
+        }
+        let durationText = BuildHistoryStore.formatDuration(elapsed)
+        let summary: String
+        if success {
+            summary = "\n执行结束（耗时 \(durationText)）。\n"
+        } else if cancelled {
+            summary = forced
+                ? "\n任务已强制停止（耗时 \(durationText)）。\n"
+                : "\n任务已停止（耗时 \(durationText)）。\n"
+        } else {
+            summary = "\n执行失败，退出码 \(status)（耗时 \(durationText)）。\n"
+        }
+        appendOutput(summary, color: success ? .systemGreen : .systemRed, isError: !success)
+        revealButton.isHidden = true
+        uploadPgyerButton.isHidden = true
+        updateErrorIndicators()
+        AppLog.write(
+            "native task finish: name=\(name) success=\(success) cancelled=\(cancelled) forced=\(forced) status=\(status) elapsed=\(durationText)",
+            level: success ? .info : (cancelled ? .warn : .error),
+            category: .runner
+        )
+        statusPill.set(success ? .success : .failure, "\(success ? "已完成" : (cancelled ? "已停止" : "执行失败")) · \(name)")
+        stopButton.isHidden = true
+        activeNativeTask = nil
+        isStopping = false
+        onStateChange?()
+        onProcessFinished?(success)
+        onSelfTestCheck?()
+    }
+
     func terminate() {
+        AppLog.write("task terminate requested: name=\(lastTaskName)", level: .warn, category: .runner)
         isStopping = true
         if let activeNativeTask {
             statusPill.set(.running, "正在停止…")
             activeNativeTask.cancel()
+            let generation = runGeneration
+            let taskName = lastTaskName
+            // 若后台系统调用未在 0.6s 内退出，强制解绑 UI，确保用户绝不被卡死在「正在停止…」
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self, self.runGeneration == generation, self.activeNativeTask === activeNativeTask else { return }
+                self.runGeneration += 1
+                self.outputBuffer.reset()
+                self.finishNativeTaskUI(name: taskName, status: 130, cancelled: true, forced: true)
+            }
             return
         }
         guard let activeProcess, activeProcess.isRunning else { return }
@@ -580,10 +666,8 @@ final class ProcessRunner {
                         if let i = phases.install { self.lastInstallSeconds = i }
                         if let l = phases.launch { self.lastLaunchSeconds = l }
                     }
-                    if let packageExtension, line.hasPrefix("打包完成：/") {
-                        let path = String(line.dropFirst("打包完成：".count))
-                        let url = URL(fileURLWithPath: path)
-                        if url.pathExtension.lowercased() == packageExtension { packageURL = url }
+                    if let packageExtension, let url = Self.parseBuiltPackageURL(from: line, expectedExtension: packageExtension) {
+                        packageURL = url
                     }
                 }
                 let isMatchedError = !trimmed.isEmpty && Self.isLikelyErrorLine(trimmed)
@@ -697,11 +781,16 @@ final class ProcessRunner {
     var canClearOutput: Bool { clearButton.isEnabled }
 
     func clearOutput() {
-        outputBuffer.reset()
+        let pending = outputBuffer.drain()
+        let pendingConfirmation = pending.contains { $0.needsConfirmation && $0.text.contains("输入 CLEAN 移到废纸篓") }
         outputView.string = ""
         hasRealOutput = false
         copyOutputButton.isEnabled = false
         resetErrorState()
+        if pendingConfirmation {
+            slideToConfirm.reset()
+            confirmationRow.isHidden = false
+        }
         if !isRunning {
             clearButton.isEnabled = false
             statusPill.set(.idle, L("空闲", "Idle"))
@@ -715,6 +804,18 @@ final class ProcessRunner {
               close > line.index(after: open) else { return nil }
         let abi = line[line.index(after: open)..<close].trimmingCharacters(in: .whitespacesAndNewlines)
         return abi.isEmpty ? nil : abi
+    }
+
+    static func parseBuiltPackageURL(from line: String, expectedExtension: String) -> URL? {
+        guard line.hasPrefix("打包完成：/") else { return nil }
+        var path = String(line.dropFirst("打包完成：".count))
+        if let suffixRange = path.range(of: "（产物时间：") {
+            path = String(path[..<suffixRange.lowerBound])
+        }
+        path = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty else { return nil }
+        let url = URL(fileURLWithPath: path)
+        return url.pathExtension.lowercased() == expectedExtension.lowercased() ? url : nil
     }
 
     static func parsePhaseMetrics(from line: String) -> (build: Double?, install: Double?, launch: Double?)? {
@@ -740,6 +841,7 @@ final class ProcessRunner {
         lastLaunchSeconds = nil
         lastInjectedABI = nil
         revealButton.isHidden = true
+        uploadPgyerButton.isHidden = true
         latestButton.isHidden = true
         matchedErrorCount = 0
         matchedErrorLines.removeAll()
